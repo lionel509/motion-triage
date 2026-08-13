@@ -24,8 +24,7 @@ tracked and classified at once:
 ![walking tracked across the frame](docs/demos/v0.1_walking_tracked.gif)
 
 > Demo footage is from the **MEVA** dataset (Kitware / IARPA, CC BY 4.0 —
-> consented actors). No customer or private footage ever appears here; that's
-> the privacy boundary, enforced in [`.gitignore`](.gitignore).
+> consented actors). 
 
 ## What it does
 
