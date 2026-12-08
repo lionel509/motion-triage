@@ -1052,7 +1052,7 @@ fn zone_line_reason(tracks: &[Track], w: f32, h: f32, meta: &ZonesMeta) -> Optio
 }
 
 /// Loaded behavior NN + its routing policy. Built once at startup from
-/// BEHAVIOR_MODEL / BEHAVIOR_ALERT_CLASSES / BEHAVIOR_MIN_CONF.
+/// BEHAVIOR_MODEL / BEHAVIOR_ALERT_CLASSES / BEHAVIOR_BENIGN_CLASSES / BEHAVIOR_MIN_CONF.
 struct BehaviorCtx {
     session: Mutex<Session>,
     meta: behavior::ModelMeta,
@@ -1061,6 +1061,10 @@ struct BehaviorCtx {
     /// and the rule engine keeps alert authority. Populate as alert-grade
     /// classes (crouching, climbing, …) earn their stripes in shadow.
     alert_classes: Vec<String>,
+    /// Classes allowed to DISMISS a soft geometry read (CSV env, empty by
+    /// default): when the NN's mass over them is sure, it overrules
+    /// geometry's loitering guess.
+    benign_classes: Vec<String>,
     min_conf: f32,
 }
 
@@ -1075,13 +1079,15 @@ impl BehaviorCtx {
         anyhow::ensure!(meta.channels == behavior::CHANNELS,
             "behavior model trained with {} channels, this build expects {} — \
              retrain or upgrade in lockstep", meta.channels, behavior::CHANNELS);
-        let alert_classes: Vec<String> = std::env::var("BEHAVIOR_ALERT_CLASSES")
-            .unwrap_or_default()
+        let csv = |k: &str| -> Vec<String> { std::env::var(k).unwrap_or_default()
             .split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-            .collect();
+            .collect() };
+        let (alert_classes, benign_classes) =
+            (csv("BEHAVIOR_ALERT_CLASSES"), csv("BEHAVIOR_BENIGN_CLASSES"));
         let min_conf: f32 = std::env::var("BEHAVIOR_MIN_CONF").ok()
             .and_then(|v| v.parse().ok()).unwrap_or(0.8);
-        Ok(Some(Self { session: Mutex::new(build_session(&model)?), meta, alert_classes, min_conf }))
+        Ok(Some(Self { session: Mutex::new(build_session(&model)?), meta, alert_classes,
+                       benign_classes, min_conf }))
     }
 }
 
@@ -1089,6 +1095,24 @@ impl BehaviorCtx {
 /// routing rule is unit-testable without a model.
 fn behavior_escalates(class: &str, conf: f32, alert_classes: &[String], min_conf: f32) -> bool {
     conf >= min_conf && alert_classes.iter().any(|c| c == class)
+}
+
+/// Geometry's soft, FP-prone reads (the SOFT_MIN_CONF family): the only
+/// reasons a benign NN read may overrule. Hard reasons stay ungated, and so
+/// does pacing: it ties running and outranks crouch/scaling as the track's
+/// reason, so dismissing it could hide them.
+const SOFT_REASONS: [&str; 6] =
+    ["loitering", "u_turn", "direction_change", "sudden_stop", "erratic", "approach"];
+
+/// The NN's total probability over the benign classes: look-alike everyday
+/// classes (phone vs talking vs standing) add up instead of splitting the vote.
+fn benign_mass(probs: &[f32], classes: &[String], benign: &[String]) -> f32 {
+    probs.iter().zip(classes).filter(|(_, c)| benign.contains(c)).map(|(p, _)| p).sum()
+}
+
+/// Should the NN's benign mass DISMISS the track's soft geometry alert? Pure.
+fn behavior_dismisses(benign_p: f32, reason: &str, min_conf: f32) -> bool {
+    benign_p >= min_conf && SOFT_REASONS.contains(&reason)
 }
 
 /// Minimum pose-matched frames before the NN gets a say — below this the
@@ -1220,6 +1244,12 @@ fn run_triage(session: &Session, frames: &[image::RgbImage], meta: &ZonesMeta,
                                     && d != Decision::Alert {
                                     d = Decision::Alert;
                                     v.decision = "alert".into();
+                                    v.reason = format!("behavior_{cls}");
+                                } else if d == Decision::Alert && behavior_dismisses(
+                                    benign_mass(&probs, &bc.meta.classes, &bc.benign_classes),
+                                    &v.reason, bc.min_conf) {
+                                    d = Decision::Dismiss;
+                                    v.decision = "dismiss".into();
                                     v.reason = format!("behavior_{cls}");
                                 }
                                 v.behavior = Some(cls);
@@ -1504,7 +1534,9 @@ async fn main() -> Result<()> {
         let beh_banner = match &behavior {
             Some(b) => format!("behavior on ({} classes{})", b.meta.classes.len(),
                 if b.alert_classes.is_empty() { ", informational".to_string() }
-                else { format!(", alerts on {:?}", b.alert_classes) }),
+                else { format!(", alerts on {:?}", b.alert_classes) }
+                + &if b.benign_classes.is_empty() { String::new() }
+                   else { format!(", dismisses on {:?}", b.benign_classes) }),
             None => "behavior off".to_string(),
         };
         // Optional suspicion policy: SUS_POLICY=<path>.json adds a per-track
@@ -1619,6 +1651,25 @@ mod tests {
         // default EMPTY allow-list the NN is purely informational.
         assert!(!behavior_escalates("walking", 0.99, &allow, 0.8));
         assert!(!behavior_escalates("walking", 0.99, &[], 0.8));
+    }
+
+    #[test]
+    fn benign_nn_read_dismisses_only_soft_geometry() {
+        let classes: Vec<String> = ["phone", "pickup", "talking"].map(String::from).to_vec();
+        let benign = vec!["phone".to_string(), "talking".to_string()];
+        // Look-alike everyday classes add up: 0.45 phone + 0.40 talking is a
+        // sure "normal", though neither alone clears 0.8 (#5)…
+        let p = benign_mass(&[0.45, 0.15, 0.40], &classes, &benign);
+        assert!((p - 0.85).abs() < 1e-6);
+        assert!(behavior_dismisses(p, "loitering", 0.8));
+        // …not when unsure, not when not opted in…
+        assert!(!behavior_dismisses(benign_mass(&[0.3, 0.4, 0.3], &classes, &benign), "loitering", 0.8));
+        assert_eq!(benign_mass(&[0.45, 0.15, 0.40], &classes, &[]), 0.0);
+        // …and never over a hard reason, whatever the NN says.
+        assert!(!behavior_dismisses(0.99, "running", 0.8));
+        assert!(!behavior_dismisses(0.99, "intrusion", 0.8));
+        // pacing can mask running/crouch as the track's top reason (#7 review)
+        assert!(!behavior_dismisses(0.99, "pacing", 0.8));
     }
 
     const W: f32 = 1920.0;

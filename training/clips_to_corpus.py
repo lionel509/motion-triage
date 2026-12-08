@@ -88,6 +88,15 @@ def greedy_iou_tracks(
     return [t["frames"] for t in tracks]
 
 
+def window_tracks(per_frame: list[list[dict]], win: int, **kw) -> list[dict[int, dict]]:
+    """Track each ``win``-frame window on its own (a long clip becomes
+    service-sized tracks); frame indices stay relative to the whole clip."""
+    win = win or len(per_frame) or 1
+    return [{fi + off: d for fi, d in t.items()}
+            for off in range(0, len(per_frame), win)
+            for t in greedy_iou_tracks(per_frame[off:off + win], **kw)]
+
+
 def clip_timestamp(path: Path) -> datetime:
     m = TS_RE.search(path.stem)
     if m:
@@ -114,12 +123,14 @@ def extract_clip(
     w = h = 0
     src_i = 0
     while len(per_frame) < max_frames:
+        if src_i % step:  # grab() skips the colour conversion of unused frames
+            src_i += 1
+            if not cap.grab():
+                break
+            continue
         ok, frame = cap.read()
         if not ok:
             break
-        if src_i % step:
-            src_i += 1
-            continue
         src_i += 1
         h, w = frame.shape[:2]
         res = model.predict(frame, imgsz=imgsz, conf=conf, classes=[0],
@@ -191,6 +202,9 @@ def main() -> int:
     # for ≥1 s (6 frames). 96 frames covers a full 15 s clip at 6 fps.
     p.add_argument("--fps", type=float, default=6.0, help="sampling rate")
     p.add_argument("--max-frames", type=int, default=96, help="per clip")
+    p.add_argument("--window-s", type=float, default=0,
+                   help="track within windows this long (e.g. 30 to match a "
+                        "/triage cut on long MEVA clips; 0 = whole clip)")
     p.add_argument("--iou-threshold", type=float, default=0.3)
     p.add_argument("--max-gap", type=int, default=6,
                    help="sampled frames a track survives unseen")
@@ -249,8 +263,9 @@ def main() -> int:
                 n_err += 1
                 print(f"  [{ci}/{len(clips)}] {clip.name}: SKIP ({e})", file=sys.stderr)
                 continue
-            tracks = greedy_iou_tracks(
-                per_frame, iou_threshold=args.iou_threshold, max_gap=args.max_gap)
+            tracks = window_tracks(
+                per_frame, round(args.window_s * sfps),
+                iou_threshold=args.iou_threshold, max_gap=args.max_gap)
             kept = 0
             ts = clip_timestamp(clip)
             for ti, tr in enumerate(t for t in tracks if len(t) >= args.min_frames):

@@ -1,0 +1,5 @@
+# Real MEVA KPF lines (kitware-meva-training: 2018-03-15.15-35-00.15-40-00.bus.G508, 2018-03-15.15-55-01.16-00-01.admin.G329), CC BY 4.0, Kitware/IARPA.
+- {'act': {'act2': {'person_texts_on_phone': 1.0}, 'actors': [{'id1': 1, 'timespan': [{'tsr0': [0, 154]}]}], 'id2': 0, 'src_status': 'good', 'timespan': [{'tsr0': [0, 154]}]}}
+- {'act': {'act2': {'person_talks_to_person': 1.0}, 'actors': [{'id1': 23, 'timespan': [{'tsr0': [3103, 3475]}]}, {'id1': 24, 'timespan': [{'tsr0': [3103, 3475]}]}], 'id2': 20, 'src_status': 'good', 'timespan': [{'tsr0': [3103, 3475]}]}}
+- {'act': {'act2': {'person_sits_down': 1.0}, 'actors': [{'id1': 9, 'timespan': [{'tsr0': [1819, 1841]}]}], 'id2': 8, 'src_status': 'good', 'timespan': [{'tsr0': [1819, 1841]}]}}
+- {'act': {'act2': {'person_opens_facility_door': 1.0}, 'actors': [{'id1': 3, 'timespan': [{'tsr0': [3933, 3997]}]}], 'id2': 2, 'src_status': 'good', 'timespan': [{'tsr0': [3933, 3997]}]}}

@@ -36,18 +36,33 @@ MEVA_SRC_FPS = 30.0
 ACTIVITY_MAP = {
     "person_carries_heavy_object": "carrying",
     "person_picks_up_object": "pickup",
-    "person_sets_down_object": "pickup",
-    "person_sitting_down": "sitting",
-    "person_standing_up": "sitting",
+    "person_puts_down_object": "pickup",
+    "person_steals_object": "pickup",
+    "person_abandons_package": "pickup",
+    "person_sits_down": "sitting",
+    "person_stands_up": "sitting",
     "person_opens_facility_door": "door",
     "person_closes_facility_door": "door",
-    "person_enters_through_structure": "door",
-    "person_exits_through_structure": "door",
-    "object_transfer": "handoff",
-    "hand_interaction": "handoff",
-    "specialized_texting_phone": "phone",
-    "specialized_talking_phone": "phone",
-    "person_reading_document": "phone",
+    "person_enters_scene_through_structure": "door",
+    "person_exits_scene_through_structure": "door",
+    "person_transfers_object": "handoff",
+    "hand_interacts_with_person": "handoff",
+    "person_purchases": "handoff",
+    "person_texts_on_phone": "phone",
+    "person_talks_on_phone": "phone",
+    "person_reads_document": "phone",
+    "person_interacts_with_laptop": "phone",
+    "person_talks_to_person": "talking",
+    "person_embraces_person": "talking",
+    "person_opens_vehicle_door": "vehicle",
+    "person_closes_vehicle_door": "vehicle",
+    "person_enters_vehicle": "vehicle",
+    "person_exits_vehicle": "vehicle",
+    "person_opens_trunk": "vehicle",
+    "person_closes_trunk": "vehicle",
+    "person_loads_vehicle": "vehicle",
+    "person_unloads_vehicle": "vehicle",
+    "person_rides_bicycle": "bicycle",
 }
 
 # Any meva<tag>_ prefix (meva_, mevacarry_, mevadoor_, mevaopens_, …); the
@@ -58,6 +73,12 @@ CLIP_RE = re.compile(
     r"^meva(?:[a-z]+)?_([a-z]+)_(G\d+)(?:-[\w.-]+?)?__(\d{8})T(\d{6})Z")
 KPF_RE = re.compile(
     r"(\d{4}-\d{2}-\d{2})\.(\d{2})-(\d{2})-(\d{2})\.[\d-]+\.(\w+)\.(G\d+)[.-]activities\.yml$")
+
+
+def _load(path: Path) -> list:
+    """libyaml when present: a 25 MB geom.yml takes ~13 s instead of ~55 s."""
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    return yaml.load(path.read_text(encoding="utf-8", errors="ignore"), Loader=loader) or []
 
 
 def index_kpf(root: Path) -> dict[tuple, Path]:
@@ -79,7 +100,7 @@ def parse_activities(path: Path) -> list[tuple[str, int, int, int]]:
     naive whitespace handling silently corrupts long activity names (e.g.
     ``person_carries_heavy_object``). ``act2`` loads as ``{name: conf}``.
     """
-    doc = yaml.safe_load(path.read_text(encoding="utf-8", errors="ignore")) or []
+    doc = _load(path)
     out = []
     for item in doc:
         act = item.get("act") if isinstance(item, dict) else None
@@ -100,7 +121,7 @@ def parse_activities(path: Path) -> list[tuple[str, int, int, int]]:
 
 def parse_geom(path: Path) -> dict[int, dict[int, tuple]]:
     """actor_id -> {source_frame: (x1,y1,x2,y2)}. ``g0`` is a 'x1 y1 x2 y2' str."""
-    doc = yaml.safe_load(path.read_text(encoding="utf-8", errors="ignore")) or []
+    doc = _load(path)
     geo: dict[int, dict[int, tuple]] = defaultdict(dict)
     for item in doc:
         g = item.get("geom") if isinstance(item, dict) else None
@@ -115,8 +136,12 @@ def parse_geom(path: Path) -> dict[int, dict[int, tuple]]:
     return geo
 
 
-def center(b):
-    return ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0, max(1.0, b[3] - b[1]))
+def iou(a, b) -> float:
+    """IoU of two (x1, y1, x2, y2) boxes."""
+    iw = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    ih = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - iw * ih
+    return iw * ih / union if union > 0 else 0.0
 
 
 def match_track(frames, step, acts, geo) -> tuple[str, int] | None:
@@ -133,13 +158,16 @@ def match_track(frames, step, acts, geo) -> tuple[str, int] | None:
             src = fr["frame_index"] * step
             if not (f0 - 30 <= src <= f1 + 30):  # ±~1s: tracks fragment at edges
                 continue
-            near = min(actor, key=lambda t: abs(t - src), default=None)
-            if near is None or abs(near - src) > step * 3:
+            # nearest annotated frame within ±3 steps (dict lookups, not a scan
+            # of every geom frame: 5-min clips have ~9k per actor)
+            near = next((t for d in range(step * 3 + 1) for t in (src - d, src + d)
+                         if t in actor), None)
+            if near is None:
                 continue
-            acx, acy, ah = center(actor[near])
             b = fr["box"]
-            ocx, ocy = (b["x1"] + b["x2"]) / 2.0, (b["y1"] + b["y2"]) / 2.0
-            if ((ocx - acx) ** 2 + (ocy - acy) ** 2) ** 0.5 < 0.7 * ah:
+            # box overlap, not centre distance: in a crowd a neighbour's centre
+            # is within a body-height, so bystanders inherited the activity
+            if iou(actor[near], (b["x1"], b["y1"], b["x2"], b["y2"])) >= 0.4:
                 hits += 1
         if hits >= 2 and hits > best_n:
             best, best_n = beh, hits
