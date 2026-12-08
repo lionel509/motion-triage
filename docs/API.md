@@ -78,6 +78,11 @@ know the camera's native resolution.
 - `tracks[].sus_score` / `sus_alert` — suspicion in `[0,1]` and whether it
   crossed the policy threshold (see below). Present only when a `SUS_POLICY`
   is loaded.
+- `tracks[].path` — v2 path estimation: `{ "next_1s": [x, y], "surprise": s }`,
+  the person's foot point (bottom-centre of the box, frame fractions) 1 s after
+  the track's last frame, and the model's mean 1 s-ahead error along the track in
+  % of frame (`null` when the track is too short to have a 1 s future). Present
+  only when `PATH_MODEL` is set and the track spans at least 0.8 s (see `/live`).
 - `tracks[].keypoints` — per-frame 17-joint skeletons, COCO order, `[x, y, conf]`
   in source-frame pixels. Omitted/empty until the pose layer ships.
 - `tracks[].identity` — present **only** on a track the v3 reversal-split audit
@@ -111,6 +116,34 @@ sus_alert = sus >= threshold
 The policy is a plain JSON file ([`service/sus_policy.example.json`](../service/sus_policy.example.json)) —
 the same `pacing` is benign at noon and an alert at 3 a.m., and that's tuned per
 site in seconds, not retrained. Walking weighs `0.0`: never suspicious on its own.
+
+---
+
+## `POST /live` — path estimation on a live feed
+
+One frame at a time, as it arrives; no clip window, no waiting for the clip to
+end. Skips pose and behavior: it only needs boxes, so it is cheap enough for every
+frame of a camera.
+
+| field    | type    | notes                                                                    |
+|----------|---------|--------------------------------------------------------------------------|
+| `frame`  | jpeg    | the newest frame                                                         |
+| `camera` | string  | optional, default `"default"`. Each camera keeps its own tracker state.  |
+| `t`      | seconds | optional capture time; must increase per camera. Defaults to the server's monotonic clock. |
+
+```json
+{ "t": 12.4, "tracks": [
+  { "id": 3, "box": [0.41, 0.30, 0.47, 0.62],
+    "path": { "next_1s": [0.44, 0.63], "surprise": 0.21 } } ] }
+```
+
+`tracks` lists the people seen in this frame (`box` = `[x1, y1, x2, y2]`, frame
+fractions). `path` is `null` until the track is 0.8 s old, or when `PATH_MODEL`
+is unset. It is causal: `next_1s` uses only the last 0.8 s, and `surprise` is
+taken over the last ~5 s (all the history kept, so memory stays bounded). The
+`t` values drive the prediction, so real capture times beat arrival times when the
+feed jitters. Errors come back as `{ "error": "…" }`. `training/live_replay.py`
+replays a clip against it in real time and scores the predictions.
 
 ---
 

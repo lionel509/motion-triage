@@ -9,6 +9,7 @@
 //! The Python pipeline extracts the clip frames (it has ffmpeg) and POSTs them
 //! to /triage; this service does the ML on the Apple GPU and returns the verdict.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -273,84 +274,97 @@ fn motion_incompatible(vel: Option<(f32, f32)>, step: (f32, f32), bh: f32) -> bo
 /// the exact geometry-only behavior.
 fn track(frames: &[Vec<Det>], sigs: &[Vec<identity::ColorSig>],
          cfg: &identity::IdentityConfig, gating: bool) -> Vec<Track> {
-    let empty: Vec<identity::ColorSig> = Vec::new();
-    let sig_at = |fi: usize, di: usize| -> Option<identity::ColorSig> {
-        sigs.get(fi).unwrap_or(&empty).get(di).copied()
-    };
-    let mut tracks: Vec<Track> = Vec::new();
-    let mut next_id = 0usize;
+    let (mut tracks, mut next_id) = (Vec::new(), 0usize);
     for (fi, dets) in frames.iter().enumerate() {
-        let mut used = vec![false; dets.len()];
-        for t in tracks.iter_mut() {
-            if fi - t.last_frame > MAX_GAP { continue; }
-            // Running clothing signature of this track (mean of seen frames).
-            // Only meaningful when gating + we have sigs; cheap over a few frames.
-            let tmean = if gating && !t.color_sigs.is_empty() {
-                Some(identity::color_mean(&t.color_sigs))
-            } else { None };
-            // Veto: an outfit clearly unlike the track's own is a DIFFERENT
-            // person — refuse the association so they spawn their own track
-            // instead of being stitched into a fake reversal. Lenient on strong
-            // box overlap (geometry is trustworthy there); strict otherwise.
-            let vetoed = |di: usize, overlap: f32| -> bool {
-                let (Some(tm), Some(cs)) = (tmean, sig_at(fi, di)) else { return false };
-                if overlap >= cfg.strong_iou || tm.weak || cs.weak { return false; }
-                identity::color_distance(&tm, &cs) > cfg.veto_color_dist
-            };
-            let mut best = (IOU_TRACK, usize::MAX);
-            for (di, d) in dets.iter().enumerate() {
-                if used[di] || d.cls != t.cls { continue; } // never merge a person into a car track
-                let s = iou(&t.last, d);
-                if s > best.0 && !vetoed(di, s) { best = (s, di); }
-            }
-            // Fallback: no box overlapped (fast mover / post-occlusion shift).
-            // Take the nearest unused same-class det within TRACK_DIST_BH of the
-            // last box-height — re-links the track instead of spawning a new one
-            // (which would read as a reversal/vanish). Distance, not IoU, so it
-            // survives a frame-to-frame jump bigger than a box. The veto is
-            // STRICT here (overlap=0): this fallback is exactly the path that
-            // stitches person-A-exits to person-B-enters.
-            if best.1 == usize::MAX {
-                let bh = (t.last.y2 - t.last.y1).max(1.0);
-                let (lcx, lcy) = (t.last.cx(), t.last.cy());
-                // Appearance-FREE motion veto (works at night/IR where color is
-                // weak): a track moving one way can't instantly claim a detection
-                // requiring the opposite heading — that's two people, not one
-                // reversing person. Gated to the distance-fallback only, so a real
-                // pacer (who reverses but keeps overlapping boxes → IoU match) is
-                // untouched. This is the night-robust half of the un-merge.
-                let tvel = track_velocity(&t.centers);
-                let mut bd = TRACK_DIST_BH * bh;
-                for (di, d) in dets.iter().enumerate() {
-                    if used[di] || d.cls != t.cls { continue; }
-                    let step = (d.cx() - lcx, d.cy() - lcy);
-                    if gating && motion_incompatible(tvel, step, bh) { continue; }
-                    let dist = (step.0 * step.0 + step.1 * step.1).sqrt();
-                    if dist < bd && !vetoed(di, 0.0) { bd = dist; best.1 = di; }
-                }
-            }
-            if best.1 != usize::MAX {
-                let d = dets[best.1];
-                used[best.1] = true;
-                t.last = d; t.last_frame = fi;
-                t.centers.push((d.cx(), d.cy())); t.heights.push(d.h());
-                t.frame_idxs.push(fi);
-                t.boxes.push(d);
-                t.color_sigs.push(sig_at(fi, best.1).unwrap_or_default());
-            }
-        }
-        for (di, d) in dets.iter().enumerate() {
-            if !used[di] {
-                tracks.push(Track { id: next_id, cls: d.cls, last_frame: fi, first_frame: fi,
-                    first: *d, last: *d, centers: vec![(d.cx(), d.cy())], heights: vec![d.h()],
-                    frame_idxs: vec![fi], boxes: vec![*d],
-                    color_sigs: vec![sig_at(fi, di).unwrap_or_default()],
-                    split_from: None, split_by: None });
-                next_id += 1;
-            }
-        }
+        track_step(&mut tracks, &mut next_id, fi, dets, sigs.get(fi).map(Vec::as_slice).unwrap_or_default(), cfg, gating);
     }
     tracks
+}
+
+/// One frame of tracking (`sigs` parallel to `dets`, or empty). `track()` loops
+/// this over a clip; /live calls it once per arriving frame.
+fn track_step(tracks: &mut Vec<Track>, next_id: &mut usize, fi: usize, dets: &[Det],
+              sigs: &[identity::ColorSig], cfg: &identity::IdentityConfig, gating: bool) {
+    let sig_at = |di: usize| -> Option<identity::ColorSig> { sigs.get(di).copied() };
+    let mut used = vec![false; dets.len()];
+    for t in tracks.iter_mut() {
+        if fi - t.last_frame > MAX_GAP { continue; }
+        // Running clothing signature of this track (mean of seen frames).
+        // Only meaningful when gating + we have sigs; cheap over a few frames.
+        let tmean = if gating && !t.color_sigs.is_empty() {
+            Some(identity::color_mean(&t.color_sigs))
+        } else { None };
+        // Veto: an outfit clearly unlike the track's own is a DIFFERENT
+        // person — refuse the association so they spawn their own track
+        // instead of being stitched into a fake reversal. Lenient on strong
+        // box overlap (geometry is trustworthy there); strict otherwise.
+        let vetoed = |di: usize, overlap: f32| -> bool {
+            let (Some(tm), Some(cs)) = (tmean, sig_at(di)) else { return false };
+            if overlap >= cfg.strong_iou || tm.weak || cs.weak { return false; }
+            identity::color_distance(&tm, &cs) > cfg.veto_color_dist
+        };
+        let mut best = (IOU_TRACK, usize::MAX);
+        for (di, d) in dets.iter().enumerate() {
+            if used[di] || d.cls != t.cls { continue; } // never merge a person into a car track
+            let s = iou(&t.last, d);
+            if s > best.0 && !vetoed(di, s) { best = (s, di); }
+        }
+        // Fallback: no box overlapped (fast mover / post-occlusion shift).
+        // Take the nearest unused same-class det within TRACK_DIST_BH of the
+        // last box-height — re-links the track instead of spawning a new one
+        // (which would read as a reversal/vanish). Distance, not IoU, so it
+        // survives a frame-to-frame jump bigger than a box. The veto is
+        // STRICT here (overlap=0): this fallback is exactly the path that
+        // stitches person-A-exits to person-B-enters.
+        if best.1 == usize::MAX {
+            let bh = (t.last.y2 - t.last.y1).max(1.0);
+            let (lcx, lcy) = (t.last.cx(), t.last.cy());
+            // Appearance-FREE motion veto (works at night/IR where color is
+            // weak): a track moving one way can't instantly claim a detection
+            // requiring the opposite heading — that's two people, not one
+            // reversing person. Gated to the distance-fallback only, so a real
+            // pacer (who reverses but keeps overlapping boxes → IoU match) is
+            // untouched. This is the night-robust half of the un-merge.
+            let tvel = track_velocity(&t.centers);
+            let mut bd = TRACK_DIST_BH * bh;
+            for (di, d) in dets.iter().enumerate() {
+                if used[di] || d.cls != t.cls { continue; }
+                let step = (d.cx() - lcx, d.cy() - lcy);
+                if gating && motion_incompatible(tvel, step, bh) { continue; }
+                let dist = (step.0 * step.0 + step.1 * step.1).sqrt();
+                if dist < bd && !vetoed(di, 0.0) { bd = dist; best.1 = di; }
+            }
+        }
+        if best.1 != usize::MAX {
+            let d = dets[best.1];
+            used[best.1] = true;
+            t.last = d; t.last_frame = fi;
+            t.centers.push((d.cx(), d.cy())); t.heights.push(d.h());
+            t.frame_idxs.push(fi);
+            t.boxes.push(d);
+            t.color_sigs.push(sig_at(best.1).unwrap_or_default());
+        }
+    }
+    for (di, d) in dets.iter().enumerate() {
+        if !used[di] {
+            tracks.push(Track { id: *next_id, cls: d.cls, last_frame: fi, first_frame: fi,
+                first: *d, last: *d, centers: vec![(d.cx(), d.cy())], heights: vec![d.h()],
+                frame_idxs: vec![fi], boxes: vec![*d],
+                color_sigs: vec![sig_at(di).unwrap_or_default()],
+                split_from: None, split_by: None });
+            *next_id += 1;
+        }
+    }
+
+}
+
+/// A track's foot point (bottom-centre of the box) per seen frame as
+/// `[t seconds, x, y]`, frame fractions; `time` maps frame index -> capture time.
+fn foot_points(t: &Track, w: f32, h: f32, time: impl Fn(usize) -> f64) -> Vec<[f64; 3]> {
+    (0..t.centers.len()).map(|k| {
+        let (cx, cy) = t.centers[k];
+        [time(t.frame_idxs[k]), (cx / w) as f64, ((cy + t.heights[k] / 2.0) / h) as f64]
+    }).collect()
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -405,7 +419,11 @@ struct TrackVerdict { id: usize, n: usize, straightness: f32, span: f32, dwell_f
     // carved out of a merged track — `split_from` is the original track id and
     // `decided_by` is which signal (color/body/face) judged them distinct.
     #[serde(skip_serializing_if = "Option::is_none")]
-    identity: Option<IdentityInfo> }
+    identity: Option<IdentityInfo>,
+    // v2 path estimation (path.rs). Additive: absent unless PATH_MODEL is set
+    // and the track spans at least 0.8 s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<path::PathPred> }
 
 #[derive(Serialize, Clone)]
 struct IdentityInfo { split_from: usize, decided_by: String }
@@ -718,7 +736,7 @@ fn classify(t: &Track, total_frames: usize, w: f32, h: f32, vehicles: &[Det]) ->
     (decision, TrackVerdict { id: t.id, n, straightness, span, dwell_frac, start_frac, end_frac, dwell_s: None,
         decision: decision.as_str().into(), reason: reason.into(),
         keypoints: Vec::new(), behavior: None, behavior_conf: None,
-        sus_score: None, sus_alert: None, route: None, identity: None })
+        sus_score: None, sus_alert: None, route: None, identity: None, path: None })
 }
 
 #[derive(Serialize)]
@@ -1091,7 +1109,7 @@ fn foot_in_zone(foot: (f32, f32), w: f32, h: f32, meta: &ZonesMeta) -> bool {
 fn run_triage(session: &Session, frames: &[image::RgbImage], meta: &ZonesMeta,
               pose_session: Option<&Session>, beh: Option<&BehaviorCtx>,
               night: bool, sus_policy: Option<&sus::SusPolicy>,
-              clip_seconds: f32,
+              clip_seconds: f32, path_model: Option<&path::PathModel>,
               reid: Option<&identity::ReidCtx>, face: Option<&identity::FaceCtx>,
               id_cfg: &identity::IdentityConfig, id_on: bool) -> Result<TriageResult> {
     if frames.is_empty() {
@@ -1228,6 +1246,9 @@ fn run_triage(session: &Session, frames: &[image::RgbImage], meta: &ZonesMeta,
         // Absolute dwell estimate the operator reads directly (frames are sampled
         // across the clip window, so dwell_frac × clip_seconds ≈ seconds present).
         v.dwell_s = Some((v.dwell_frac * clip_seconds * 10.0).round() / 10.0);
+        // v2 path estimation (PATH_MODEL): frames are sampled evenly across clip_seconds.
+        let secs = clip_seconds as f64 / frames.len() as f64;
+        v.path = path_model.and_then(|pm| pm.predict(&foot_points(t, w, h, |fi| fi as f64 * secs)));
         // v3: report when this track was carved out of a merged one by the audit.
         if let Some(orig) = t.split_from {
             v.identity = Some(IdentityInfo {
@@ -1258,7 +1279,7 @@ fn run_triage(session: &Session, frames: &[image::RgbImage], meta: &ZonesMeta,
         verdicts.push(TrackVerdict { id: usize::MAX, n: 0, straightness: 0.0, span: 0.0,
             dwell_frac: 0.0, start_frac: 0.0, end_frac: 0.0, dwell_s: None, decision: "alert".into(), reason: reason.into(),
             keypoints: Vec::new(), behavior: None, behavior_conf: None,
-            sus_score: None, sus_alert: None, route: Some(mp_route.into()), identity: None });
+            sus_score: None, sus_alert: None, route: Some(mp_route.into()), identity: None, path: None });
     }
     // Zone / door analytics (operator-drawn zones + lines, if any were POSTed).
     // The operator drew that boundary deliberately → crossing it IS the alert.
@@ -1267,7 +1288,7 @@ fn run_triage(session: &Session, frames: &[image::RgbImage], meta: &ZonesMeta,
         verdicts.push(TrackVerdict { id: usize::MAX, n: 0, straightness: 0.0, span: 0.0,
             dwell_frac: 0.0, start_frac: 0.0, end_frac: 0.0, dwell_s: None, decision: "alert".into(), reason: reason.into(),
             keypoints: Vec::new(), behavior: None, behavior_conf: None,
-            sus_score: None, sus_alert: None, route: Some("alert".into()), identity: None });
+            sus_score: None, sus_alert: None, route: Some("alert".into()), identity: None, path: None });
     }
     let event = if decisions.iter().any(|d| *d == Decision::Alert) { Decision::Alert } else { Decision::Dismiss };
     // Event route = the most severe track route (alert > vlm > dismiss).
@@ -1336,6 +1357,11 @@ struct AppState {
     behavior: Option<Arc<BehaviorCtx>>,
     // Optional suspicion policy (SUS_POLICY env). None = no sus fields emitted.
     sus: Option<Arc<sus::SusPolicy>>,
+    // Optional path estimator (PATH_MODEL env). None = no `path` field emitted.
+    path: Option<Arc<path::PathModel>>,
+    // POST /live: per-camera trackers + the clock for frames without a `t`.
+    live: Arc<Mutex<HashMap<String, LiveCam>>>,
+    started: Instant,
     // v3 identity. `id_on` gates the always-free clothing-color tracker veto +
     // reversal split (default on; IDENTITY_GATING=0 reverts to exact prior
     // behavior). `reid`/`face` are the optional OSNet/ArcFace embedders.
@@ -1383,7 +1409,7 @@ async fn triage_endpoint(State(st): State<AppState>, mut mp: Multipart) -> Json<
         let s = st.session.lock().unwrap();
         let pose_guard = st.pose.as_ref().map(|p| p.lock().unwrap());
         run_triage(&s, &frames, &meta, pose_guard.as_deref(), st.behavior.as_deref(),
-                   night, st.sus.as_deref(), clip_seconds,
+                   night, st.sus.as_deref(), clip_seconds, st.path.as_deref(),
                    st.reid.as_deref(), st.face.as_deref(), &st.id_cfg, st.id_on)
     }).await;
     // On ANY failure, fail safe → escalate (let the VLM decide rather than drop).
@@ -1392,6 +1418,65 @@ async fn triage_endpoint(State(st): State<AppState>, mut mp: Multipart) -> Json<
         Ok(Err(e)) => Json(serde_json::json!({"decision":"escalate","error":e.to_string()})),
         Err(e) => Json(serde_json::json!({"decision":"escalate","error":format!("join: {e}")})),
     }
+}
+
+// ---- POST /live: one frame at a time, as it arrives ----
+// Per-camera tracker state; history is capped at LIVE_WINDOW_S (bounded memory).
+const LIVE_WINDOW_S: f64 = 5.0;
+#[derive(Default)]
+struct LiveCam { tracks: Vec<Track>, next_id: usize,
+    // times[k] = capture time of frame index base + k (retained frames only)
+    base: usize, times: Vec<f64> }
+
+fn live_step(cam: &mut LiveCam, session: &Session, pm: Option<&path::PathModel>, img: &image::RgbImage,
+             t: f64, cfg: &identity::IdentityConfig, gating: bool) -> Result<serde_json::Value> {
+    anyhow::ensure!(cam.times.last().is_none_or(|&last| t > last), "t must increase per camera");
+    let dets = detect(session, img)?;
+    let sigs: Vec<_> = if gating { dets.iter().map(|d| identity::color_sig(img, d)).collect() } else { Vec::new() };
+    let fi = cam.base + cam.times.len();
+    cam.times.push(t);
+    track_step(&mut cam.tracks, &mut cam.next_id, fi, &dets, &sigs, cfg, gating);
+    // Retire what the path needs no more: old frames, lost tracks, old history.
+    let k = cam.times.partition_point(|&x| t - x > LIVE_WINDOW_S);
+    cam.times.drain(..k);
+    cam.base += k;
+    cam.tracks.retain(|tr| fi - tr.last_frame <= MAX_GAP);
+    for tr in cam.tracks.iter_mut() {
+        let n = tr.frame_idxs.partition_point(|&f| f < cam.base);
+        tr.centers.drain(..n); tr.heights.drain(..n); tr.frame_idxs.drain(..n);
+        tr.boxes.drain(..n); tr.color_sigs.drain(..n);
+    }
+    let (w, h) = (img.width() as f32, img.height() as f32);
+    let tracks: Vec<_> = cam.tracks.iter().filter(|tr| tr.cls == PERSON_CLASS && tr.last_frame == fi).map(|tr| {
+        let path = pm.and_then(|m| m.predict(&foot_points(tr, w, h, |f| cam.times[f - cam.base])));
+        let b = &tr.last;
+        let box_ = [b.x1 / w, b.y1 / h, b.x2 / w, b.y2 / h].map(|v| ((v as f64) * 1e4).round() / 1e4);
+        serde_json::json!({"id": tr.id, "box": box_, "path": path})
+    }).collect();
+    Ok(serde_json::json!({"t": t, "tracks": tracks}))
+}
+
+async fn live_endpoint(State(st): State<AppState>, mut mp: Multipart) -> Json<serde_json::Value> {
+    let (mut frame, mut camera, mut t) = (Vec::new(), "default".to_string(), None::<f64>);
+    while let Ok(Some(field)) = mp.next_field().await {
+        let name = field.name().map(|s| s.to_string());
+        let Ok(b) = field.bytes().await else { continue };
+        match name.as_deref() {
+            Some("frame") => frame = b.to_vec(),
+            Some("camera") => camera = String::from_utf8_lossy(&b).trim().to_string(),
+            Some("t") => t = String::from_utf8_lossy(&b).trim().parse().ok().filter(|x: &f64| x.is_finite()),
+            _ => {}
+        }
+    }
+    let t = t.unwrap_or_else(|| st.started.elapsed().as_secs_f64());
+    let res = tokio::task::spawn_blocking(move || {
+        let img = image::load_from_memory(&frame)?.to_rgb8();
+        let s = st.session.lock().unwrap();
+        let mut cams = st.live.lock().unwrap();
+        live_step(cams.entry(camera).or_default(), &s, st.path.as_deref(), &img, t, &st.id_cfg, st.id_on)
+    }).await;
+    Json(res.map_err(anyhow::Error::from).and_then(|r| r)
+        .unwrap_or_else(|e| serde_json::json!({"error": e.to_string()})))
 }
 
 #[tokio::main]
@@ -1434,6 +1519,13 @@ async fn main() -> Result<()> {
             Some(s) => format!("sus on (threshold {})", s.threshold),
             None => "sus off".to_string(),
         };
+        // Optional path estimator: PATH_MODEL=<path>.json from training/train_path.py.
+        let path = match std::env::var("PATH_MODEL") {
+            Ok(p) if !p.trim().is_empty() => Some(Arc::new(path::PathModel::load(&p).ok_or_else(
+                || anyhow::anyhow!("PATH_MODEL set but {p} is missing/invalid JSON"))?)),
+            _ => None,
+        };
+        let path_on = if path.is_some() { "on" } else { "off" };
         // v3 identity: clothing-color tracker veto + reversal split are ON by
         // default (the whole point — stop merging two people into fake pacing);
         // IDENTITY_GATING=0 reverts to exact geometry-only behavior. Body Re-ID
@@ -1450,13 +1542,15 @@ async fn main() -> Result<()> {
         let app = Router::new()
             .route("/health", get(health))
             .route("/triage", post(triage_endpoint))
+            .route("/live", post(live_endpoint))
             // 16 frames of full-res 4 MP JPEG fit comfortably; axum's 2 MB
             // default rejects multi-frame posts mid-stream (curl error 55).
             .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
-            .with_state(AppState { session, pose, behavior, sus, id_on, id_cfg, reid, face });
+            .with_state(AppState { session, pose, behavior, sus, path, live: Default::default(), started: Instant::now(), id_on, id_cfg, reid, face });
         let addr = format!("0.0.0.0:{port}");
-        println!("motion-triage serving on {addr} (model {model}, pose {}, {}, {}, {})",
-                 if pose_on { "on" } else { "off" }, beh_banner, sus_banner, id_banner);
+        println!("motion-triage serving on {addr} (model {model}, pose {}, {}, {}, {}, path {})",
+                 if pose_on { "on" } else { "off" }, beh_banner, sus_banner, id_banner,
+                 path_on);
         let listener = tokio::net::TcpListener::bind(&addr).await?;
         axum::serve(listener, app).await?;
         return Ok(());
@@ -1493,7 +1587,7 @@ async fn main() -> Result<()> {
     let input = args.get(2).map(String::as_str).unwrap_or("testdata/clip");
     let session = build_session(model)?;
     let frames = load_frames(input)?;
-    let r = run_triage(&session, &frames, &ZonesMeta::default(), None, None, false, None, 60.0,
+    let r = run_triage(&session, &frames, &ZonesMeta::default(), None, None, false, None, 60.0, None,
                        None, None, &identity::IdentityConfig::default(), id_on)?;
     println!("{} frames · detect {} ms ({:.1} ms/frame, CoreML) · {} track(s) · identity {}",
         r.frames, r.detect_ms, r.detect_ms as f64 / r.frames.max(1) as f64, r.tracks.len(),
