@@ -81,7 +81,7 @@ def _is_val(sample_id: str) -> bool:
 
 
 _CUT_VIDEO = re.compile(r"(\d{4}-\d{2}-\d{2})\.(\d{2}-\d{2}-\d{2})\.[\d-]+\.(\w+)\.G\d+")
-_MEVA_ID = re.compile(r"meva[a-z]*_([a-z]+)_G\d+__(\d{8}T\d{6})Z")
+_MEVA_ID = re.compile(r"meva[a-z]*_([a-z]+)_G\d+(?:-[\w.-]+?)?__(\d{8}T\d{6})Z")
 
 
 def _in_cuts(rec: dict, cuts: list[dict]) -> bool:
@@ -189,8 +189,7 @@ def main() -> int:
 
     # ---- Load + label -----------------------------------------------------
     import numpy as np
-    cuts = (json.loads(Path(args.holdout_cuts).read_text())
-            if args.holdout_cuts and Path(args.holdout_cuts).exists() else [])
+    cuts = json.loads(Path(args.holdout_cuts).read_text()) if args.holdout_cuts else []
     held = [0]
 
     def keep(rec):
