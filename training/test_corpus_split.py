@@ -39,6 +39,8 @@ class HoldoutCuts(unittest.TestCase):
         # #9's test cuts leaked into training through other cameras (#5)
         other_cam = self.rec("meva_school_G299__20180315T145004Z-t3", 1000, 1100)  # 204-224 s
         self.assertTrue(_in_cuts(other_cam, self.cuts))
+        # augment_clips.py copies (-dark, -rot…) are the same footage (#14 review)
+        self.assertTrue(_in_cuts(self.rec("meva_school_G299-dark__20180315T145004Z-t3", 1000, 1100), self.cuts))
 
     def test_other_times_and_sites_stay(self):
         self.assertFalse(_in_cuts(self.rec("meva_school_G299__20180315T145004Z-t3", 0, 100), self.cuts))
