@@ -24,6 +24,7 @@ use ort::session::{builder::GraphOptimizationLevel, Session};
 use serde::Serialize;
 
 mod behavior;
+mod custody;
 mod draw;
 mod identity;
 mod path;
@@ -73,6 +74,7 @@ const DEAD_BOX_MOTION: f32 = 0.006; // total center path / frame-diagonal
 const DEAD_BOX_SCALE: f32 = 0.02;   // apparent-size change across the clip
 
 fn is_vehicle(c: usize) -> bool { VEHICLE_CLASSES.contains(&c) }
+fn conf(cls: usize) -> f32 { if custody::is_carried(cls) { custody::CONF } else { CONF } }
 
 /// A person box is taller-than-wide to roughly square; a box much WIDER than
 /// tall is a horizontal object (railing, counter edge, shelf lip) the detector
@@ -199,9 +201,9 @@ fn detect(session: &Session, img: &image::RgbImage) -> Result<Vec<Det>> {
         let mut dets = Vec::new();
         for i in 0..shape[1] {
             let score = out[[0, i, 4]];
-            if score < CONF { continue; }
             let cls = out[[0, i, 5]].round() as usize;
-            if cls != PERSON_CLASS && !is_vehicle(cls) { continue; }
+            if score < conf(cls) { continue; }
+            if cls != PERSON_CLASS && !is_vehicle(cls) && !custody::is_carried(cls) { continue; }
             let (x1, y1, x2, y2) = (out[[0, i, 0]], out[[0, i, 1]], out[[0, i, 2]], out[[0, i, 3]]);
             dets.push(Det {
                 x1: (x1 - px) / scale, y1: (y1 - py) / scale,
@@ -225,8 +227,8 @@ fn detect(session: &Session, img: &image::RgbImage) -> Result<Vec<Det>> {
             let s = out[[0, 4 + c, a]];
             if s > score { score = s; cls = c; }
         }
-        if score < CONF { continue; }
-        if cls != PERSON_CLASS && !is_vehicle(cls) { continue; }
+        if score < conf(cls) { continue; }
+        if cls != PERSON_CLASS && !is_vehicle(cls) && !custody::is_carried(cls) { continue; }
         let (cx, cy, w, h) = (out[[0, 0, a]], out[[0, 1, a]], out[[0, 2, a]], out[[0, 3, a]]);
         dets.push(Det {
             x1: ((cx - w / 2.0) - px) / scale, y1: ((cy - h / 2.0) - py) / scale,
@@ -749,6 +751,9 @@ struct TriageResult { decision: String, route: String, reason: String, detect_ms
     // window (synthetic-only / no persons) → caller uses the full clip.
     #[serde(skip_serializing_if = "Option::is_none")]
     active_window: Option<ActiveWindow>,
+    // Carried-object hand-overs (custody.rs); absent when nothing changed hands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    custody: Vec<custody::Custody>,
     tracks: Vec<TrackVerdict> }
 
 /// Compact raw-NN summary the operator reads directly — no sentence-building.
@@ -1137,7 +1142,7 @@ fn run_triage(session: &Session, frames: &[image::RgbImage], meta: &ZonesMeta,
               reid: Option<&identity::ReidCtx>, face: Option<&identity::FaceCtx>,
               id_cfg: &identity::IdentityConfig, id_on: bool) -> Result<TriageResult> {
     if frames.is_empty() {
-        return Ok(TriageResult { decision: "dismiss".into(), route: "dismiss".into(), reason: "no_person".into(), detect_ms: 0, frames: 0, summary: "0 ppl".into(), active_window: None, tracks: vec![] });
+        return Ok(TriageResult { decision: "dismiss".into(), route: "dismiss".into(), reason: "no_person".into(), detect_ms: 0, frames: 0, summary: "0 ppl".into(), active_window: None, custody: vec![], tracks: vec![] });
     }
     let (w, h) = (frames[0].width() as f32, frames[0].height() as f32);
     let t0 = Instant::now();
@@ -1320,20 +1325,24 @@ fn run_triage(session: &Session, frames: &[image::RgbImage], meta: &ZonesMeta,
             keypoints: Vec::new(), behavior: None, behavior_conf: None,
             sus_score: None, sus_alert: None, route: Some("alert".into()), identity: None, path: None });
     }
-    let event = if decisions.iter().any(|d| *d == Decision::Alert) { Decision::Alert } else { Decision::Dismiss };
+    let secs = clip_seconds as f64 / frames.len() as f64;
+    let custody = custody::detect(&tracks, frames.len(), |fi| (fi as f64 * secs * 100.0).round() / 100.0);
+    let event = if decisions.iter().any(|d| *d == Decision::Alert) || !custody.is_empty() { Decision::Alert } else { Decision::Dismiss };
     // Event route = the most severe track route (alert > vlm > dismiss).
     let event_route = verdicts.iter()
         .filter_map(|v| v.route.as_deref())
         .map(|r| match r { "alert" => sus::Route::Alert, "vlm" => sus::Route::Vlm, _ => sus::Route::Dismiss })
         .max_by_key(|r| r.rank())
         .unwrap_or(if event == Decision::Alert { sus::Route::Alert } else { sus::Route::Dismiss });
+    // A custody change is worth the VLM, never less (a higher route stands).
+    let event_route = if custody.is_empty() || event_route == sus::Route::Alert { event_route } else { sus::Route::Vlm };
     // Event reason = highest-severity reason among tracks that aren't dismissed,
     // so the headline reason matches what actually drove the route.
     let reason = verdicts.iter()
         .filter(|v| v.route.as_deref() != Some("dismiss") && v.decision == "alert")
         .max_by_key(|v| reason_severity(&v.reason))
         .map(|v| v.reason.clone())
-        .unwrap_or_else(|| "none".into());
+        .unwrap_or_else(|| if custody.is_empty() { "none" } else { "custody_change" }.into());
     let summary = nn_summary(&verdicts);
     // Event-level active window = union over real tracks (exclude synthetic
     // id==usize::MAX rows and degenerate 0-span rows). The dashboard trims the
@@ -1351,7 +1360,7 @@ fn run_triage(session: &Session, frames: &[image::RgbImage], meta: &ZonesMeta,
         }
     };
     Ok(TriageResult { decision: event.as_str().into(), route: event_route.as_str().into(),
-        reason, detect_ms: det_ms, frames: frames.len(), summary, active_window, tracks: verdicts })
+        reason, detect_ms: det_ms, frames: frames.len(), summary, active_window, custody, tracks: verdicts })
 }
 
 fn build_session(model: &str) -> Result<Session> {
