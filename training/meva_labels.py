@@ -75,6 +75,12 @@ KPF_RE = re.compile(
     r"(\d{4}-\d{2}-\d{2})\.(\d{2})-(\d{2})-(\d{2})\.[\d-]+\.(\w+)\.(G\d+)[.-]activities\.yml$")
 
 
+def _load(path: Path) -> list:
+    """libyaml when present: a 25 MB geom.yml takes ~13 s instead of ~55 s."""
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    return yaml.load(path.read_text(encoding="utf-8", errors="ignore"), Loader=loader) or []
+
+
 def index_kpf(root: Path) -> dict[tuple, Path]:
     """(date8, hhmmss, site, cam) -> activities.yml path."""
     idx = {}
@@ -94,7 +100,7 @@ def parse_activities(path: Path) -> list[tuple[str, int, int, int]]:
     naive whitespace handling silently corrupts long activity names (e.g.
     ``person_carries_heavy_object``). ``act2`` loads as ``{name: conf}``.
     """
-    doc = yaml.safe_load(path.read_text(encoding="utf-8", errors="ignore")) or []
+    doc = _load(path)
     out = []
     for item in doc:
         act = item.get("act") if isinstance(item, dict) else None
@@ -115,7 +121,7 @@ def parse_activities(path: Path) -> list[tuple[str, int, int, int]]:
 
 def parse_geom(path: Path) -> dict[int, dict[int, tuple]]:
     """actor_id -> {source_frame: (x1,y1,x2,y2)}. ``g0`` is a 'x1 y1 x2 y2' str."""
-    doc = yaml.safe_load(path.read_text(encoding="utf-8", errors="ignore")) or []
+    doc = _load(path)
     geo: dict[int, dict[int, tuple]] = defaultdict(dict)
     for item in doc:
         g = item.get("geom") if isinstance(item, dict) else None
