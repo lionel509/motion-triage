@@ -24,6 +24,7 @@ use ort::session::{builder::GraphOptimizationLevel, Session};
 use serde::Serialize;
 
 mod behavior;
+mod custody;
 mod draw;
 mod identity;
 mod path;
