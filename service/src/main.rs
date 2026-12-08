@@ -1062,7 +1062,8 @@ struct BehaviorCtx {
     /// classes (crouching, climbing, …) earn their stripes in shadow.
     alert_classes: Vec<String>,
     /// Classes allowed to DISMISS a soft geometry read (CSV env, empty by
-    /// default): a sure "walking" overrules geometry's loitering guess.
+    /// default): when the NN's mass over them is sure, it overrules
+    /// geometry's loitering guess.
     benign_classes: Vec<String>,
     min_conf: f32,
 }
@@ -1101,9 +1102,15 @@ fn behavior_escalates(class: &str, conf: f32, alert_classes: &[String], min_conf
 const SOFT_REASONS: [&str; 7] =
     ["loitering", "pacing", "u_turn", "direction_change", "sudden_stop", "erratic", "approach"];
 
-/// Should this NN classification DISMISS the track's soft geometry alert? Pure.
-fn behavior_dismisses(class: &str, conf: f32, reason: &str, benign: &[String], min_conf: f32) -> bool {
-    conf >= min_conf && benign.iter().any(|c| c == class) && SOFT_REASONS.contains(&reason)
+/// The NN's total probability over the benign classes: look-alike everyday
+/// classes (phone vs talking vs standing) add up instead of splitting the vote.
+fn benign_mass(probs: &[f32], classes: &[String], benign: &[String]) -> f32 {
+    probs.iter().zip(classes).filter(|(_, c)| benign.contains(c)).map(|(p, _)| p).sum()
+}
+
+/// Should the NN's benign mass DISMISS the track's soft geometry alert? Pure.
+fn behavior_dismisses(benign_p: f32, reason: &str, min_conf: f32) -> bool {
+    benign_p >= min_conf && SOFT_REASONS.contains(&reason)
 }
 
 /// Route of an event-level read. Over all-dismissed tracks, multi_person is a
@@ -1243,7 +1250,8 @@ fn run_triage(session: &Session, frames: &[image::RgbImage], meta: &ZonesMeta,
                                     v.decision = "alert".into();
                                     v.reason = format!("behavior_{cls}");
                                 } else if d == Decision::Alert && behavior_dismisses(
-                                    &cls, p, &v.reason, &bc.benign_classes, bc.min_conf) {
+                                    benign_mass(&probs, &bc.meta.classes, &bc.benign_classes),
+                                    &v.reason, bc.min_conf) {
                                     d = Decision::Dismiss;
                                     v.decision = "dismiss".into();
                                     v.reason = format!("behavior_{cls}");
