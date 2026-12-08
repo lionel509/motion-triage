@@ -1621,6 +1621,30 @@ mod tests {
         assert!(!behavior_escalates("walking", 0.99, &[], 0.8));
     }
 
+    #[test]
+    fn benign_nn_read_dismisses_only_soft_geometry() {
+        let benign = vec!["walking".to_string(), "talking".to_string()];
+        // A sure "walking" read overrules geometry's soft loiter read (#5)…
+        assert!(behavior_dismisses("walking", 0.93, "loitering", &benign, 0.8));
+        // …not when unsure, not for a non-benign class, not when not opted in…
+        assert!(!behavior_dismisses("walking", 0.62, "loitering", &benign, 0.8));
+        assert!(!behavior_dismisses("pickup", 0.99, "loitering", &benign, 0.8));
+        assert!(!behavior_dismisses("walking", 0.99, "loitering", &[], 0.8));
+        // …and never over a hard reason, whatever the NN says.
+        assert!(!behavior_dismisses("walking", 0.99, "running", &benign, 0.8));
+        assert!(!behavior_dismisses("walking", 0.99, "intrusion", &benign, 0.8));
+    }
+
+    #[test]
+    fn event_route_over_dismissed_tracks() {
+        assert_eq!(event_route("multi_person", false, false), "dismiss");
+        assert_eq!(event_route("converging", false, false), "vlm");
+        // NN dismissals on: two dismissed people closing in is a walk-past (#5)
+        assert_eq!(event_route("converging", false, true), "dismiss");
+        assert_eq!(event_route("converging", true, true), "vlm");
+        assert_eq!(event_route("multi_person", true, true), "vlm");
+    }
+
     const W: f32 = 1920.0;
     const H: f32 = 1080.0;
 
