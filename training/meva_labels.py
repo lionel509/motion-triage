@@ -93,30 +93,31 @@ def index_kpf(root: Path) -> dict[tuple, Path]:
     return idx
 
 
-def parse_activities(path: Path) -> list[tuple[str, int, int, int]]:
-    """-> [(behavior, actor_id, start_frame, end_frame)] for mapped activities.
+def raw_activities(path: Path) -> list[tuple[str, int, int, int]]:
+    """-> [(MEVA activity name, actor_id, start_frame, end_frame)], unmapped names too.
 
     Parsed with a real YAML loader — KPF wraps long tokens across lines, so
     naive whitespace handling silently corrupts long activity names (e.g.
     ``person_carries_heavy_object``). ``act2`` loads as ``{name: conf}``.
     """
-    doc = _load(path)
     out = []
-    for item in doc:
+    for item in _load(path):
         act = item.get("act") if isinstance(item, dict) else None
         if not act:
             continue
-        a2 = act.get("act2") or {}
-        beh = ACTIVITY_MAP.get(next(iter(a2), ""))
-        if not beh:
-            continue
+        name = next(iter(act.get("act2") or {}), "")
         for actor in act.get("actors", []):
             aid = actor.get("id1")
             for ts in actor.get("timespan", []):
                 tsr = ts.get("tsr0")
-                if aid is not None and tsr:
-                    out.append((beh, int(aid), int(tsr[0]), int(tsr[1])))
+                if name and aid is not None and tsr:
+                    out.append((name, int(aid), int(tsr[0]), int(tsr[1])))
     return out
+
+
+def parse_activities(path: Path) -> list[tuple[str, int, int, int]]:
+    """-> [(behavior, actor_id, start_frame, end_frame)] for mapped activities."""
+    return [(ACTIVITY_MAP[n], *rest) for n, *rest in raw_activities(path) if n in ACTIVITY_MAP]
 
 
 def parse_geom(path: Path) -> dict[int, dict[int, tuple]]:
