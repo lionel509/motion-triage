@@ -1,0 +1,8 @@
+# Real MEVA KPF lines (kitware: 2018-03-15.14-50-00.14-55-00.school.G421), CC BY 4.0, Kitware/IARPA.
+- {'act': {'act2': {'person_picks_up_object': 1.0}, 'actors': [{'id1': 37, 'timespan': [{'tsr0': [2933, 2949]}]}, {'id1': 36, 'timespan': [{'tsr0': [2933, 2949]}]}], 'id2': 15, 'src_status': 'good', 'timespan': [{'tsr0': [2933, 2949]}]}}
+- {'act': {'act2': {'person_picks_up_object': 1.0}, 'actors': [{'id1': 147, 'timespan': [{'tsr0': [6615, 6633]}]}, {'id1': 146, 'timespan': [{'tsr0': [6615, 6633]}]}], 'id2': 102, 'src_status': 'good', 'timespan': [{'tsr0': [6615, 6633]}]}}
+- {'act': {'act2': {'person_sits_down': 1.0}, 'actors': [{'id1': 75, 'timespan': [{'tsr0': [1659, 1703]}]}], 'id2': 53, 'src_status': 'good', 'timespan': [{'tsr0': [1659, 1703]}]}}
+- {'act': {'act2': {'person_steals_object': 1.0}, 'actors': [{'id1': 145, 'timespan': [{'tsr0': [6544, 6684]}]}, {'id1': 144, 'timespan': [{'tsr0': [6544, 6684]}]}], 'id2': 101, 'src_status': 'good', 'timespan': [{'tsr0': [6544, 6684]}]}}
+- {'act': {'act2': {'person_steals_object': 1.0}, 'actors': [{'id1': 222, 'timespan': [{'tsr0': [7748, 7880]}]}, {'id1': 223, 'timespan': [{'tsr0': [7748, 7880]}]}], 'id2': 141, 'src_status': 'good', 'timespan': [{'tsr0': [7748, 7880]}]}}
+- {'act': {'act2': {'person_talks_to_person': 1.0}, 'actors': [{'id1': 27, 'timespan': [{'tsr0': [911, 1181]}]}, {'id1': 28, 'timespan': [{'tsr0': [1409, 2925]}]}, {'id1': 26, 'timespan': [{'tsr0': [911, 2925]}]}, {'id1': 25, 'timespan': [{'tsr0': [1078, 2925]}]}], 'id2': 11, 'src_status': 'good', 'timespan': [{'tsr0': [911, 2925]}]}}
+- {'act': {'act2': {'person_texts_on_phone': 1.0}, 'actors': [{'id1': 85, 'timespan': [{'tsr0': [1759, 5007]}]}], 'id2': 62, 'src_status': 'good', 'timespan': [{'tsr0': [1759, 5007]}]}}
