@@ -1,8 +1,19 @@
 //! Object custody (#10): carried objects (bags, laptops) are tracked like people,
 //! each gets an owner, and a custody change is the one moment worth a paid model.
+use std::cmp::Reverse;
+
 use serde::Serialize;
 
-use crate::Track;
+use crate::{Det, Track, MAX_GAP, PERSON_CLASS};
+
+// COCO has no "box" class; boxes stay invisible until a detector has one.
+const CARRIED: [(usize, &str); 4] = [(24, "backpack"), (26, "handbag"), (28, "suitcase"), (63, "laptop")];
+pub const CONF: f32 = 0.10; // bags are small and dark; the person floor of 0.30 hides most of them
+const MIN_SEEN: usize = 4; // shorter object tracks are detector flicker
+const MOVE: f32 = 0.3; // object heights per frame that count as moving
+const HOLD: usize = 2; // seen frames a change must last before it fires
+
+pub fn is_carried(cls: usize) -> bool { CARRIED.iter().any(|&(c, _)| c == cls) }
 
 #[derive(Serialize, Debug)]
 pub struct Custody {
@@ -15,8 +26,51 @@ pub struct Custody {
     pub t: f64,
 }
 
-pub fn detect(_tracks: &[Track], _n_frames: usize, _time: impl Fn(usize) -> f64) -> Vec<Custody> {
-    vec![]
+fn at(t: &Track, f: usize) -> Option<&Det> { t.frame_idxs.binary_search(&f).ok().map(|k| &t.boxes[k]) }
+fn dist(a: &Det, b: &Det) -> f32 { (a.cx() - b.cx()).hypot(a.cy() - b.cy()) }
+
+/// Object center inside the person box grown by 0.2 of the person's height.
+fn near(o: &Det, p: &Det) -> bool {
+    let m = 0.2 * p.h();
+    (p.x1 - m..=p.x2 + m).contains(&o.cx()) && (p.y1 - m..=p.y2 + m).contains(&o.cy())
+}
+
+/// One event per carried-object track. Owner = the person next to it most often
+/// in at least half of its first half (earlier arrival wins a tie), so a thief who carries it
+/// longer afterwards can't take the title. Change = it moves, or its track ends
+/// before the clip does, with a non-owner next to it and the owner not.
+/// `time` maps a frame index to seconds.
+pub fn detect(tracks: &[Track], n_frames: usize, time: impl Fn(usize) -> f64) -> Vec<Custody> {
+    let people: Vec<&Track> = tracks.iter().filter(|t| t.cls == PERSON_CLASS).collect();
+    let mut out = Vec::new();
+    for o in tracks.iter().filter(|t| is_carried(t.cls) && t.boxes.len() >= MIN_SEEN) {
+        let n = o.boxes.len();
+        let near_at = |p: &Track, k: usize| at(p, o.frame_idxs[k]).is_some_and(|b| near(&o.boxes[k], b));
+        let half = n.div_ceil(2);
+        let Some((_, owner)) = people.iter()
+            .map(|&p| ((0..half).filter(|&k| near_at(p, k)).count(), p))
+            .filter(|&(c, _)| c >= 2 && 2 * c >= half)
+            .max_by_key(|&(c, p)| (c, Reverse(p.first_frame))) else { continue };
+        // The nearest non-owner next to the object at its k-th sighting, if the owner isn't.
+        let taker = |k: usize| {
+            if near_at(owner, k) { return None; }
+            let d = |p: &&Track| dist(&o.boxes[k], at(p, o.frame_idxs[k]).unwrap());
+            people.iter().filter(|p| p.id != owner.id && near_at(p, k)).min_by(|a, b| d(a).total_cmp(&d(b)))
+        };
+        let moved = |k: usize| dist(&o.boxes[k], &o.boxes[k - 1])
+            > MOVE * o.boxes[k].h() * (o.frame_idxs[k] - o.frame_idxs[k - 1]) as f32;
+        let mut run = 0;
+        let moving = (1..n).find_map(|k| {
+            run = if moved(k) && taker(k).is_some() { run + 1 } else { 0 };
+            (run == HOLD).then(|| (k + 1 - HOLD, taker(k)))
+        });
+        let gone = || (o.last_frame + MAX_GAP + 1 < n_frames && (n - HOLD..n).all(|k| taker(k).is_some())).then(|| (n - 1, taker(n - 1)));
+        if let Some((k, Some(p))) = moving.or_else(gone) {
+            out.push(Custody { kind: "custody_change", object: o.id, cls: CARRIED.iter().find(|c| c.0 == o.cls).unwrap().1,
+                owner: owner.id, taker: p.id, t: time(o.frame_idxs[k]) });
+        }
+    }
+    out
 }
 
 #[cfg(test)]

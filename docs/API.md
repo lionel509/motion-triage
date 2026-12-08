@@ -99,6 +99,18 @@ know the camera's native resolution.
   against the actual clip length and **trims the VLM's dense frames / clip to this
   span** instead of the whole padded clip — same frame budget, every frame lands on
   the subject. Additive and backward-compatible.
+- `custody` — top-level list of carried-object hand-overs, absent when none:
+  `{ "type": "custody_change", "object": <track id>, "cls": "backpack", "owner":
+  <person track id>, "taker": <person track id>, "t": <seconds> }`. Backpack,
+  handbag, suitcase and laptop are tracked like people (COCO classes 24, 26, 28,
+  63; **COCO has no "box" class**, so boxes are not seen). The owner is the person
+  next to the object for most of its first half; the event fires when the object
+  moves, or its track ends before the clip does, with another person next to it
+  and the owner not. `t` is clip-relative, frames spread evenly over
+  `clip_seconds` (same as `dwell_s`). A custody event raises the event `route` to
+  at least `vlm` (reason `custody_change` if nothing else fired) and changes no
+  other routing. Objects use a 0.10 confidence floor (people 0.30): the bags in
+  the MEVA theft cuts score low. Track ids of objects and people share one counter.
 
 ### Suspicion scoring
 
