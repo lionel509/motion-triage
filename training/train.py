@@ -51,6 +51,7 @@ import json
 import re
 import sys
 from collections import Counter
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Iterable
 
@@ -77,6 +78,29 @@ def _is_val(sample_id: str) -> bool:
     key = m.group(0) if m else re.sub(r"-t\d+$", "", sample_id)
     h = hashlib.sha256(key.encode()).digest()
     return h[0] % 5 == 0
+
+
+_CUT_VIDEO = re.compile(r"(\d{4}-\d{2}-\d{2})\.(\d{2}-\d{2}-\d{2})\.[\d-]+\.(\w+)\.G\d+")
+_MEVA_ID = re.compile(r"meva[a-z]*_([a-z]+)_G\d+__(\d{8}T\d{6})Z")
+
+
+def _in_cuts(rec: dict, cuts: list[dict]) -> bool:
+    """Does this MEVA track overlap a test cut in time at the same site? Any
+    camera counts: MEVA films each event from several. Other ids never match."""
+    m = _MEVA_ID.match(str(rec.get("sample_id", "")))
+    idx = [f["frame_index"] for f in rec.get("frames") or [] if f]
+    if not m or not idx:
+        return False
+    t0 = datetime.strptime(m.group(2), "%Y%m%dT%H%M%S")
+    fps = float(rec.get("fps_sampled") or 5.0)
+    a, b = (t0 + timedelta(seconds=i / fps) for i in (min(idx), max(idx)))
+    for c in cuts:
+        v = _CUT_VIDEO.match(c["video"])
+        c0 = datetime.strptime(f"{v.group(1)} {v.group(2)}", "%Y-%m-%d %H-%M-%S")
+        if (v.group(3) == m.group(1) and a < c0 + timedelta(seconds=c["end_frame"] / 30)
+                and c0 + timedelta(seconds=c["start_frame"] / 30) < b):
+            return True
+    return False
 
 
 def _resolve_labels(
@@ -109,6 +133,10 @@ def main() -> int:
                    help="bootstrap walking/loitering from task_category")
     p.add_argument("--classes", default=None,
                    help="CSV class order (default: sorted labels found)")
+    p.add_argument("--holdout-cuts", default=str(
+        Path(__file__).resolve().parent.parent / "fixtures" / "theft_cuts.json"),
+                   help="test-cut list (#9); tracks overlapping a cut, on any "
+                        "camera, never train ('' = off)")
     p.add_argument("--seq-len", type=int, default=16)
     p.add_argument("--min-joint-conf", type=float, default=0.0)
     p.add_argument("--min-visibility", type=float, default=0.25)
@@ -161,6 +189,14 @@ def main() -> int:
 
     # ---- Load + label -----------------------------------------------------
     import numpy as np
+    cuts = (json.loads(Path(args.holdout_cuts).read_text())
+            if args.holdout_cuts and Path(args.holdout_cuts).exists() else [])
+    held = [0]
+
+    def keep(rec):
+        out = _in_cuts(rec, cuts)
+        held[0] += out
+        return not out
 
     def stream():
         # Stream + float32: holding every track as nested Python floats took
@@ -168,11 +204,13 @@ def main() -> int:
         for path in args.corpus:
             for s in load_corpus(path, seq_len=args.seq_len,
                                  min_joint_conf=args.min_joint_conf,
-                                 min_visibility=args.min_visibility):
+                                 min_visibility=args.min_visibility, keep=keep):
                 s.x = np.asarray(s.x, dtype=np.float32)
                 yield s
 
     labeled = _resolve_labels(stream(), args.labels_csv, args.weak_from_task_category)
+    if cuts:
+        print(f"held out {held[0]} tracks overlapping {len(cuts)} test cuts ({args.holdout_cuts})")
     if not labeled:
         print("error: no labeled samples (provide --labels-csv or "
               "--weak-from-task-category over a corpus with task_category)",
