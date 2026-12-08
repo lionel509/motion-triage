@@ -136,8 +136,12 @@ def parse_geom(path: Path) -> dict[int, dict[int, tuple]]:
     return geo
 
 
-def center(b):
-    return ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0, max(1.0, b[3] - b[1]))
+def iou(a, b) -> float:
+    """IoU of two (x1, y1, x2, y2) boxes."""
+    iw = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    ih = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - iw * ih
+    return iw * ih / union if union > 0 else 0.0
 
 
 def match_track(frames, step, acts, geo) -> tuple[str, int] | None:
@@ -160,10 +164,10 @@ def match_track(frames, step, acts, geo) -> tuple[str, int] | None:
                          if t in actor), None)
             if near is None:
                 continue
-            acx, acy, ah = center(actor[near])
             b = fr["box"]
-            ocx, ocy = (b["x1"] + b["x2"]) / 2.0, (b["y1"] + b["y2"]) / 2.0
-            if ((ocx - acx) ** 2 + (ocy - acy) ** 2) ** 0.5 < 0.7 * ah:
+            # box overlap, not centre distance: in a crowd a neighbour's centre
+            # is within a body-height, so bystanders inherited the activity
+            if iou(actor[near], (b["x1"], b["y1"], b["x2"], b["y2"])) >= 0.4:
                 hits += 1
         if hits >= 2 and hits > best_n:
             best, best_n = beh, hits
