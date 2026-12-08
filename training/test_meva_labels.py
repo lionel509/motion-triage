@@ -1,0 +1,18 @@
+"""python -m unittest discover -s training (run by ./presubmit)"""
+import unittest
+from pathlib import Path
+
+from meva_labels import parse_activities
+
+KPF = Path(__file__).resolve().parent.parent / "fixtures/real/meva_activities_everyday.yml"
+
+
+class RealKpfNames(unittest.TestCase):
+    def test_everyday_activities_map(self):
+        # MEVA's real act2 names: phone/talking/sitting were silently dropped (#5)
+        got = {beh for beh, *_ in parse_activities(KPF)}
+        self.assertEqual(got, {"phone", "talking", "sitting", "door"})
+
+
+if __name__ == "__main__":
+    unittest.main()
