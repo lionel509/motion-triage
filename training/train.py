@@ -52,6 +52,7 @@ import re
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import Iterable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from dataset import Sample, is_night, load_corpus  # noqa: E402
@@ -79,7 +80,7 @@ def _is_val(sample_id: str) -> bool:
 
 
 def _resolve_labels(
-    samples: list[Sample], labels_csv: str | None, weak: bool,
+    samples: Iterable[Sample], labels_csv: str | None, weak: bool,
 ) -> list[tuple[Sample, str]]:
     csv_map: dict[str, str] = {}
     if labels_csv:
@@ -159,14 +160,19 @@ def main() -> int:
     )
 
     # ---- Load + label -----------------------------------------------------
-    samples: list[Sample] = []
-    for path in args.corpus:
-        samples.extend(load_corpus(
-            path, seq_len=args.seq_len,
-            min_joint_conf=args.min_joint_conf,
-            min_visibility=args.min_visibility,
-        ))
-    labeled = _resolve_labels(samples, args.labels_csv, args.weak_from_task_category)
+    import numpy as np
+
+    def stream():
+        # Stream + float32: holding every track as nested Python floats took
+        # ~10 GB at 400 MEVA clips; unlabeled tracks are dropped as they pass.
+        for path in args.corpus:
+            for s in load_corpus(path, seq_len=args.seq_len,
+                                 min_joint_conf=args.min_joint_conf,
+                                 min_visibility=args.min_visibility):
+                s.x = np.asarray(s.x, dtype=np.float32)
+                yield s
+
+    labeled = _resolve_labels(stream(), args.labels_csv, args.weak_from_task_category)
     if not labeled:
         print("error: no labeled samples (provide --labels-csv or "
               "--weak-from-task-category over a corpus with task_category)",
@@ -191,7 +197,7 @@ def main() -> int:
         return 2
 
     def to_xy(rows: list[tuple[Sample, str]]):
-        x = torch.tensor([s.x for s, _ in rows], dtype=torch.float32)
+        x = torch.from_numpy(np.stack([s.x for s, _ in rows]))
         y = torch.tensor([cls_idx[lb] for _, lb in rows], dtype=torch.long)
         return x, y
 
@@ -440,7 +446,6 @@ def main() -> int:
     # Raw weights sidecar — lets non-ONNX backends (numpy reference, MLX on
     # Apple silicon — see infer_mlx.py) run the exact same model without an
     # ONNX parser. Float tensors only; BN's int counter is training bookkeeping.
-    import numpy as np
     np.savez(f"{out}.weights.npz", **{
         k: v.detach().cpu().numpy().astype("float32")
         for k, v in model.state_dict().items()
