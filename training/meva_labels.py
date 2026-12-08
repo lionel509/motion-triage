@@ -154,8 +154,11 @@ def match_track(frames, step, acts, geo) -> tuple[str, int] | None:
             src = fr["frame_index"] * step
             if not (f0 - 30 <= src <= f1 + 30):  # ±~1s: tracks fragment at edges
                 continue
-            near = min(actor, key=lambda t: abs(t - src), default=None)
-            if near is None or abs(near - src) > step * 3:
+            # nearest annotated frame within ±3 steps (dict lookups, not a scan
+            # of every geom frame: 5-min clips have ~9k per actor)
+            near = next((t for d in range(step * 3 + 1) for t in (src - d, src + d)
+                         if t in actor), None)
+            if near is None:
                 continue
             acx, acy, ah = center(actor[near])
             b = fr["box"]
