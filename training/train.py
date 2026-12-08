@@ -48,6 +48,7 @@ import argparse
 import csv
 import hashlib
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -68,8 +69,12 @@ WEAK_TASK_CATEGORY_MAP: dict[str, str] = {
 
 def _is_val(sample_id: str) -> bool:
     """Deterministic ~20% validation split (stable across retrains so the
-    val set never leaks into train between autotrain rounds)."""
-    h = hashlib.sha256(sample_id.encode()).digest()
+    val set never leaks into train between autotrain rounds). Keyed on the
+    scene, not the track: one clip's tracks, and MEVA's other cameras filming
+    the same minute (``__YYYYMMDDTHHMM``), never straddle train and val."""
+    m = re.search(r"__\d{8}T\d{4}", sample_id)
+    key = m.group(0) if m else re.sub(r"-t\d+$", "", sample_id)
+    h = hashlib.sha256(key.encode()).digest()
     return h[0] % 5 == 0
 
 

@@ -22,6 +22,10 @@ class Split(unittest.TestCase):
         ids = [f"meva_school_G330__20180307T092000Z-t{i}" for i in range(40)]
         self.assertEqual(len({_is_val(s) for s in ids}), 1)
 
+    def test_cameras_filming_the_same_minute_share_a_split(self):
+        ids = [f"meva_school_G{c}__20180307T0920{s:02d}Z-t0" for c in range(300, 340) for s in (0, 4)]
+        self.assertEqual(len({_is_val(s) for s in ids}), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
