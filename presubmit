@@ -1,0 +1,7 @@
+#!/bin/zsh
+# Local merge gate (the generic one skips this repo: Cargo.toml is in service/). cargo fmt
+# (185 diffs) and clippy (6 errors) are already red on main, so only the tests gate; they
+# include the Rust<->Python path parity check.
+cd "${0:A:h}/service" || exit 1
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-~/.cache/cargo-target}
+cargo test && echo "presubmit: PASS" || { echo "presubmit: FAIL"; exit 1; }
