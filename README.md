@@ -137,7 +137,7 @@ better over time. The tier numbers track **capability**, not a model binary:
 | v0.2 | `v0.2_multiflag_cafeteria.gif` | many people at once, head-direction arrows, and the first MEVA-trained flags |
 | v1.0 | — | 26n-pose parity model: macro-F1 0.907, **night 0.909** (night weakness closed); deployed live + suspicion scoring |
 | v1.1 | — | carrying 0.89 + pickup 0.80 — six behavior flags functional (multi-flag macro-F1 0.82). Clean demo GIFs are being regenerated with the higher-confidence pipeline; the `door` flag is weak (F1 0.62) and was phantom-firing on bright spots / low-confidence detections, now being hardened. |
-| v2.0 | — | **path estimation, live**: each person's foot point 1 s ahead + a surprise score, from one ridge layer on velocity features (`training/train_path.py`, `PATH_MODEL`). 1 s-ahead error on 78 held-out MEVA tracks: **0.34%** of frame vs 0.39% constant velocity. Runs on a live feed (`POST /live`, one frame at a time): 1.02% vs 1.36% on a 60 s real-time replay, p95 44 ms/frame at 5 fps. |
+| v2.0 | — | **path estimation, live**: each person's foot point 1 s ahead + a surprise score, from one ridge layer on velocity features (`training/train_path.py`, `PATH_MODEL`). 1 s-ahead error on 78 held-out MEVA tracks: **0.27%** of frame vs 0.34% constant velocity. Runs on a live feed (`POST /live`, one frame at a time): 1.02% vs 1.36% on a 60 s real-time replay, p95 44 ms/frame at 5 fps. |
 
 ## The contract
 
