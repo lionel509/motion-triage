@@ -25,6 +25,7 @@ use serde::Serialize;
 mod behavior;
 mod draw;
 mod identity;
+mod path;
 mod pose;
 mod sus;
 
@@ -1528,6 +1529,18 @@ mod tests {
 
     const W: f32 = 1920.0;
     const H: f32 = 1080.0;
+
+    // `path` is additive: no key at all unless a PATH_MODEL produced one.
+    #[test]
+    fn path_key_absent_unless_predicted() {
+        let t = person_track(0, vec![(900.0, 650.0), (1100.0, 670.0)], 120.0);
+        let mut v = classify(&t, 16, W, H, &[]).1;
+        assert!(serde_json::to_value(&v).unwrap().get("path").is_none());
+        v.path = Some(path::PathPred { next_1s: [0.5, 0.25], surprise: None });
+        let j = serde_json::to_value(&v).unwrap();
+        assert_eq!(j["path"]["next_1s"], serde_json::json!([0.5, 0.25]));
+        assert!(j["path"]["surprise"].is_null());
+    }
 
     fn det(cx: f32, cy: f32, h: f32, cls: usize) -> Det {
         let w = h * 0.4; // rough person aspect; for cars we pass an explicit h
