@@ -1652,16 +1652,19 @@ mod tests {
 
     #[test]
     fn benign_nn_read_dismisses_only_soft_geometry() {
-        let benign = vec!["walking".to_string(), "talking".to_string()];
-        // A sure "walking" read overrules geometry's soft loiter read (#5)…
-        assert!(behavior_dismisses("walking", 0.93, "loitering", &benign, 0.8));
-        // …not when unsure, not for a non-benign class, not when not opted in…
-        assert!(!behavior_dismisses("walking", 0.62, "loitering", &benign, 0.8));
-        assert!(!behavior_dismisses("pickup", 0.99, "loitering", &benign, 0.8));
-        assert!(!behavior_dismisses("walking", 0.99, "loitering", &[], 0.8));
+        let classes: Vec<String> = ["phone", "pickup", "talking"].map(String::from).to_vec();
+        let benign = vec!["phone".to_string(), "talking".to_string()];
+        // Look-alike everyday classes add up: 0.45 phone + 0.40 talking is a
+        // sure "normal", though neither alone clears 0.8 (#5)…
+        let p = benign_mass(&[0.45, 0.15, 0.40], &classes, &benign);
+        assert!((p - 0.85).abs() < 1e-6);
+        assert!(behavior_dismisses(p, "loitering", 0.8));
+        // …not when unsure, not when not opted in…
+        assert!(!behavior_dismisses(benign_mass(&[0.3, 0.4, 0.3], &classes, &benign), "loitering", 0.8));
+        assert_eq!(benign_mass(&[0.45, 0.15, 0.40], &classes, &[]), 0.0);
         // …and never over a hard reason, whatever the NN says.
-        assert!(!behavior_dismisses("walking", 0.99, "running", &benign, 0.8));
-        assert!(!behavior_dismisses("walking", 0.99, "intrusion", &benign, 0.8));
+        assert!(!behavior_dismisses(0.99, "running", 0.8));
+        assert!(!behavior_dismisses(0.99, "intrusion", 0.8));
     }
 
     #[test]
