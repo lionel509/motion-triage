@@ -72,7 +72,7 @@ def main() -> int:
             km = kpf_name.match(stem)
             if not km:
                 continue
-            key = f"drops-123-r13/{km.group(1)}/{km.group(2)}/{stem}.r13.avi"
+            key = f"drops-123-r13/{km.group(1)}/{stem.split('.')[2][:2]}/{stem}.r13.avi"  # folder = END hour
             try:
                 size = s3.head_object(Bucket=BUCKET, Key=key)["ContentLength"]
             except Exception:  # noqa: BLE001 — not all annotated clips are in this drop

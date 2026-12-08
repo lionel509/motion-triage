@@ -91,7 +91,7 @@ def flags(r, cut) -> tuple[bool, bool, bool]:
 def fetch(stem, clips: Path) -> Path | None:
     dest = clips / f"{stem}.r13.avi"
     if not dest.exists():
-        url = f"https://{BUCKET}.s3.amazonaws.com/drops-123-r13/{stem[:10]}/{stem[11:13]}/{dest.name}"
+        url = f"https://{BUCKET}.s3.amazonaws.com/drops-123-r13/{stem[:10]}/{stem.split('.')[2][:2]}/{dest.name}"
         try:
             urllib.request.urlretrieve(url, f"{dest}.part")
         except OSError as e:  # not every annotated clip is in this drop
@@ -103,12 +103,17 @@ def fetch(stem, clips: Path) -> Path | None:
 
 def triage(url, clip: Path, cut) -> dict:
     import requests
-    with tempfile.TemporaryDirectory() as d:  # 150 frames at q75: /triage silently drops what passes 64 MB (#8)
-        subprocess.run(["ffmpeg", "-v", "error", "-ss", str(cut["start_frame"] / FPS), "-t", "30", "-i", str(clip),
-                        "-vf", "fps=5", "-q:v", "4", f"{d}/%03d.jpg"], check=True)  # ffmpeg q4 ~ PIL q75
-        jpgs = [f.read_bytes() for f in sorted(Path(d).glob("*.jpg"))]
-    if len(jpgs) < 145 or sum(map(len, jpgs)) > 60e6:
-        sys.exit(f"{cut['id']}: {len(jpgs)} frames, {sum(map(len, jpgs)) / 1e6:.0f} MB; not a clean 30 s cut")
+    for q in (4, 8, 12, 20):  # ffmpeg q4 ~ PIL q75; step down only if 150 frames pass /triage's 64 MB limit (#8)
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["ffmpeg", "-v", "error", "-ss", str(cut["start_frame"] / FPS), "-t", "30", "-i", str(clip),
+                            "-vf", "fps=5", "-q:v", str(q), f"{d}/%03d.jpg"], check=True)
+            jpgs = [f.read_bytes() for f in sorted(Path(d).glob("*.jpg"))]
+        if sum(map(len, jpgs)) < 60e6:
+            break
+    if q > 4:
+        print(f"  {cut['id']}: sent at ffmpeg q{q} ({sum(map(len, jpgs)) / 1e6:.0f} MB), q4 passes 64 MB")
+    if len(jpgs) < 145 or sum(map(len, jpgs)) >= 60e6:
+        sys.exit(f"{cut['id']}: not a clean 30 s cut")
     files = [("frame", ("f.jpg", b, "image/jpeg")) for b in jpgs] + \
             [("context", (None, json.dumps({"clip_seconds": 30})))]
     r = requests.post(f"{url}/triage", files=files, timeout=900).json()
