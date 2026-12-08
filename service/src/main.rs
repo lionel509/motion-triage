@@ -1098,9 +1098,11 @@ fn behavior_escalates(class: &str, conf: f32, alert_classes: &[String], min_conf
 }
 
 /// Geometry's soft, FP-prone reads (the SOFT_MIN_CONF family): the only
-/// reasons a benign NN read may overrule. Hard reasons stay ungated.
-const SOFT_REASONS: [&str; 7] =
-    ["loitering", "pacing", "u_turn", "direction_change", "sudden_stop", "erratic", "approach"];
+/// reasons a benign NN read may overrule. Hard reasons stay ungated, and so
+/// does pacing: it ties running and outranks crouch/scaling as the track's
+/// reason, so dismissing it could hide them.
+const SOFT_REASONS: [&str; 6] =
+    ["loitering", "u_turn", "direction_change", "sudden_stop", "erratic", "approach"];
 
 /// The NN's total probability over the benign classes: look-alike everyday
 /// classes (phone vs talking vs standing) add up instead of splitting the vote.
@@ -1111,12 +1113,6 @@ fn benign_mass(probs: &[f32], classes: &[String], benign: &[String]) -> f32 {
 /// Should the NN's benign mass DISMISS the track's soft geometry alert? Pure.
 fn behavior_dismisses(benign_p: f32, reason: &str, min_conf: f32) -> bool {
     benign_p >= min_conf && SOFT_REASONS.contains(&reason)
-}
-
-/// Route of an event-level read. Over all-dismissed tracks, multi_person is a
-/// recorded non-event; with NN dismissals on, so is converging. Else the VLM judges.
-fn event_route(reason: &str, any_live: bool, nn_benign: bool) -> &'static str {
-    if !any_live && (reason == "multi_person" || nn_benign) { "dismiss" } else { "vlm" }
 }
 
 /// Minimum pose-matched frames before the NN gets a say — below this the
@@ -1308,8 +1304,7 @@ fn run_triage(session: &Session, frames: &[image::RgbImage], meta: &ZonesMeta,
         // any non-dismiss member, or a converging pair, still goes to the VLM.
         let any_live = verdicts.iter().any(|v| v.id != usize::MAX
             && v.route.as_deref().is_some_and(|r| r != "dismiss"));
-        let mp_route = event_route(reason, any_live,
-                                   beh.is_some_and(|b| !b.benign_classes.is_empty()));
+        let mp_route = if reason == "multi_person" && !any_live { "dismiss" } else { "vlm" };
         if mp_route != "dismiss" { decisions.push(Decision::Alert); }
         verdicts.push(TrackVerdict { id: usize::MAX, n: 0, straightness: 0.0, span: 0.0,
             dwell_frac: 0.0, start_frac: 0.0, end_frac: 0.0, dwell_s: None, decision: "alert".into(), reason: reason.into(),
@@ -1673,16 +1668,8 @@ mod tests {
         // …and never over a hard reason, whatever the NN says.
         assert!(!behavior_dismisses(0.99, "running", 0.8));
         assert!(!behavior_dismisses(0.99, "intrusion", 0.8));
-    }
-
-    #[test]
-    fn event_route_over_dismissed_tracks() {
-        assert_eq!(event_route("multi_person", false, false), "dismiss");
-        assert_eq!(event_route("converging", false, false), "vlm");
-        // NN dismissals on: two dismissed people closing in is a walk-past (#5)
-        assert_eq!(event_route("converging", false, true), "dismiss");
-        assert_eq!(event_route("converging", true, true), "vlm");
-        assert_eq!(event_route("multi_person", true, true), "vlm");
+        // pacing can mask running/crouch as the track's top reason (#7 review)
+        assert!(!behavior_dismisses(0.99, "pacing", 0.8));
     }
 
     const W: f32 = 1920.0;
