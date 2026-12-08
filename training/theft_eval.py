@@ -105,13 +105,13 @@ def triage(url, clip: Path, cut) -> dict:
     import requests
     for q in (4, 8, 12, 20):  # ffmpeg q4 ~ PIL q75; step down only if 150 frames pass /triage's 64 MB limit (#8)
         with tempfile.TemporaryDirectory() as d:
-            subprocess.run(["ffmpeg", "-v", "error", "-ss", str(cut["start_frame"] / FPS), "-t", "30", "-i", str(clip),
+            subprocess.run(["ffmpeg", "-v", "fatal", "-ss", str(cut["start_frame"] / FPS), "-t", "30", "-i", str(clip),
                             "-vf", "fps=5", "-q:v", str(q), f"{d}/%03d.jpg"], check=True)
             jpgs = [f.read_bytes() for f in sorted(Path(d).glob("*.jpg"))]
         if sum(map(len, jpgs)) < 60e6:
             break
     if q > 4:
-        print(f"  {cut['id']}: sent at ffmpeg q{q} ({sum(map(len, jpgs)) / 1e6:.0f} MB), q4 passes 64 MB")
+        print(f"  {cut['id']}: sent at ffmpeg q{q} ({sum(map(len, jpgs)) / 1e6:.0f} MB), q4 is over 64 MB")
     if len(jpgs) < 145 or sum(map(len, jpgs)) >= 60e6:
         sys.exit(f"{cut['id']}: not a clean 30 s cut")
     files = [("frame", ("f.jpg", b, "image/jpeg")) for b in jpgs] + \
