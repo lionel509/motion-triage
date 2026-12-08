@@ -1052,7 +1052,7 @@ fn zone_line_reason(tracks: &[Track], w: f32, h: f32, meta: &ZonesMeta) -> Optio
 }
 
 /// Loaded behavior NN + its routing policy. Built once at startup from
-/// BEHAVIOR_MODEL / BEHAVIOR_ALERT_CLASSES / BEHAVIOR_MIN_CONF.
+/// BEHAVIOR_MODEL / BEHAVIOR_ALERT_CLASSES / BEHAVIOR_BENIGN_CLASSES / BEHAVIOR_MIN_CONF.
 struct BehaviorCtx {
     session: Mutex<Session>,
     meta: behavior::ModelMeta,
@@ -1061,6 +1061,9 @@ struct BehaviorCtx {
     /// and the rule engine keeps alert authority. Populate as alert-grade
     /// classes (crouching, climbing, …) earn their stripes in shadow.
     alert_classes: Vec<String>,
+    /// Classes allowed to DISMISS a soft geometry read (CSV env, empty by
+    /// default): a sure "walking" overrules geometry's loitering guess.
+    benign_classes: Vec<String>,
     min_conf: f32,
 }
 
@@ -1075,13 +1078,15 @@ impl BehaviorCtx {
         anyhow::ensure!(meta.channels == behavior::CHANNELS,
             "behavior model trained with {} channels, this build expects {} — \
              retrain or upgrade in lockstep", meta.channels, behavior::CHANNELS);
-        let alert_classes: Vec<String> = std::env::var("BEHAVIOR_ALERT_CLASSES")
-            .unwrap_or_default()
+        let csv = |k: &str| -> Vec<String> { std::env::var(k).unwrap_or_default()
             .split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-            .collect();
+            .collect() };
+        let (alert_classes, benign_classes) =
+            (csv("BEHAVIOR_ALERT_CLASSES"), csv("BEHAVIOR_BENIGN_CLASSES"));
         let min_conf: f32 = std::env::var("BEHAVIOR_MIN_CONF").ok()
             .and_then(|v| v.parse().ok()).unwrap_or(0.8);
-        Ok(Some(Self { session: Mutex::new(build_session(&model)?), meta, alert_classes, min_conf }))
+        Ok(Some(Self { session: Mutex::new(build_session(&model)?), meta, alert_classes,
+                       benign_classes, min_conf }))
     }
 }
 
@@ -1089,6 +1094,22 @@ impl BehaviorCtx {
 /// routing rule is unit-testable without a model.
 fn behavior_escalates(class: &str, conf: f32, alert_classes: &[String], min_conf: f32) -> bool {
     conf >= min_conf && alert_classes.iter().any(|c| c == class)
+}
+
+/// Geometry's soft, FP-prone reads (the SOFT_MIN_CONF family): the only
+/// reasons a benign NN read may overrule. Hard reasons stay ungated.
+const SOFT_REASONS: [&str; 7] =
+    ["loitering", "pacing", "u_turn", "direction_change", "sudden_stop", "erratic", "approach"];
+
+/// Should this NN classification DISMISS the track's soft geometry alert? Pure.
+fn behavior_dismisses(class: &str, conf: f32, reason: &str, benign: &[String], min_conf: f32) -> bool {
+    conf >= min_conf && benign.iter().any(|c| c == class) && SOFT_REASONS.contains(&reason)
+}
+
+/// Route of an event-level read. Over all-dismissed tracks, multi_person is a
+/// recorded non-event; with NN dismissals on, so is converging. Else the VLM judges.
+fn event_route(reason: &str, any_live: bool, nn_benign: bool) -> &'static str {
+    if !any_live && (reason == "multi_person" || nn_benign) { "dismiss" } else { "vlm" }
 }
 
 /// Minimum pose-matched frames before the NN gets a say — below this the
@@ -1221,6 +1242,11 @@ fn run_triage(session: &Session, frames: &[image::RgbImage], meta: &ZonesMeta,
                                     d = Decision::Alert;
                                     v.decision = "alert".into();
                                     v.reason = format!("behavior_{cls}");
+                                } else if d == Decision::Alert && behavior_dismisses(
+                                    &cls, p, &v.reason, &bc.benign_classes, bc.min_conf) {
+                                    d = Decision::Dismiss;
+                                    v.decision = "dismiss".into();
+                                    v.reason = format!("behavior_{cls}");
                                 }
                                 v.behavior = Some(cls);
                                 v.behavior_conf = Some((p * 1000.0).round() / 1000.0);
@@ -1274,7 +1300,8 @@ fn run_triage(session: &Session, frames: &[image::RgbImage], meta: &ZonesMeta,
         // any non-dismiss member, or a converging pair, still goes to the VLM.
         let any_live = verdicts.iter().any(|v| v.id != usize::MAX
             && v.route.as_deref().is_some_and(|r| r != "dismiss"));
-        let mp_route = if reason == "multi_person" && !any_live { "dismiss" } else { "vlm" };
+        let mp_route = event_route(reason, any_live,
+                                   beh.is_some_and(|b| !b.benign_classes.is_empty()));
         if mp_route != "dismiss" { decisions.push(Decision::Alert); }
         verdicts.push(TrackVerdict { id: usize::MAX, n: 0, straightness: 0.0, span: 0.0,
             dwell_frac: 0.0, start_frac: 0.0, end_frac: 0.0, dwell_s: None, decision: "alert".into(), reason: reason.into(),
@@ -1504,7 +1531,9 @@ async fn main() -> Result<()> {
         let beh_banner = match &behavior {
             Some(b) => format!("behavior on ({} classes{})", b.meta.classes.len(),
                 if b.alert_classes.is_empty() { ", informational".to_string() }
-                else { format!(", alerts on {:?}", b.alert_classes) }),
+                else { format!(", alerts on {:?}", b.alert_classes) }
+                + &if b.benign_classes.is_empty() { String::new() }
+                   else { format!(", dismisses on {:?}", b.benign_classes) }),
             None => "behavior off".to_string(),
         };
         // Optional suspicion policy: SUS_POLICY=<path>.json adds a per-track
