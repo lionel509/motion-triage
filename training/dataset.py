@@ -33,7 +33,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 V = 17  # COCO joints
 C = 6   # x, y, conf, velocity, global-dx, global-dy
@@ -136,6 +136,7 @@ def load_corpus(
     min_joint_conf: float = 0.0,
     min_visibility: float = 0.25,
     labeled_only: bool = False,
+    keep: Callable[[dict], bool] | None = None,
 ) -> Iterator[Sample]:
     """Stream Samples from an export JSONL.
 
@@ -155,8 +156,8 @@ def load_corpus(
             except json.JSONDecodeError as e:
                 raise ValueError(f"{p}:{line_no}: invalid JSON — {e}") from e
             frames = rec.get("frames")
-            if frames is None:
-                continue  # --raw line; not tensorizable
+            if frames is None or (keep and not keep(rec)):
+                continue  # --raw line (not tensorizable), or filtered out
             labels = rec.get("labels") or {}
             if labeled_only and not any(v is not None for v in labels.values()):
                 continue
