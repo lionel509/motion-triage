@@ -132,4 +132,17 @@ mod tests {
     fn nothing_when_no_person_was_there() {
         assert!(run(None, 25).is_empty());
     }
+
+    #[test]
+    fn a_scene_change_is_learned_not_blamed_on_the_next_person() {
+        // the whole frame brightens at 5 s (lights on, day/night switch); a person crosses it at 12 s
+        let (mut bg, mut out) = (Bg::default(), vec![]);
+        for f in 0..100 {
+            let v = if f < 25 { 100 } else { 200 };
+            let img = RgbImage::from_pixel(240, 135, Rgb([v, v, v]));
+            let boxes: Vec<_> = (60..65).contains(&f).then(|| (7, Det { x1: 100.0, y1: 60.0, x2: 110.0, y2: 80.0, score: 0.9, cls: PERSON_CLASS })).into_iter().collect();
+            out.extend(bg.step(&img, &boxes, f as f64 / 5.0));
+        }
+        assert!(out.is_empty(), "{out:?}");
+    }
 }
