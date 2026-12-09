@@ -5,7 +5,9 @@ starts 12 s before the annotated event (Sentinel's eval does the same); an ordin
 30 s window of a clip where every annotated activity is EVERYDAY and at least one is present.
 Scored with one /triage call per cut; detectors: (a) route != dismiss, (b) the behaviour NN says
 pickup/carrying/theft on a track in the event window (any track for ordinary cuts), (c) the
-top-level ``custody`` list is non-empty (#10).
+top-level ``custody`` list is non-empty (#10), (d) an ``object_removed`` event (#15): for a theft, one that
+starts after the event does and overlaps the stolen object's ``object_box`` in the cut list (its first
+annotated box, fractions of the frame); for an ordinary cut, any at all.
 
 ::
 
@@ -92,13 +94,19 @@ def select(kpf_root, s3_list, exclude, n=60, per_clip=2) -> list[dict]:
            [c for r in picked for c in r if c["kind"] == "ordinary"]
 
 
-def flags(r, cut) -> tuple[bool, bool, bool]:
+def flags(r, cut) -> tuple[bool, bool, bool, bool]:
     lo, hi = 0.0, 1.0
     if "event" in cut:
         lo, hi = ((f - cut["start_frame"]) / CUT for f in cut["event"])
     nn = any(t.get("behavior") in NN_FLAGS and t["start_frac"] < hi and t["end_frac"] > lo
              for t in r.get("tracks", []))
-    return r.get("route") != "dismiss", nn, bool(r.get("custody"))
+    def hit(e):  # a cut with no annotated object box (ordinary, or a UCF window) counts any event
+        if "object_box" not in cut:
+            return True
+        a, b = e["bbox"], cut["object_box"]
+        return e["t_after"] >= lo * CUT / FPS and a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+    return r.get("route") != "dismiss", nn, bool(r.get("custody")), any(hit(e) for e in r.get("removed", []))
 
 
 def fetch(stem, clips: Path) -> Path | None:
@@ -208,7 +216,7 @@ def report(got) -> str:
         if "cls" in c:
             cols.setdefault("all theft", []).append(f)
     cols = dict(sorted(cols.items(), key=lambda kv: (kv[0] == "ordinary", kv[0])))
-    names = ["(a) /triage route != dismiss", "(b) NN pickup/carrying/theft", "(c) custody-change event"]
+    names = ["(a) /triage route != dismiss", "(b) NN pickup/carrying/theft", "(c) custody-change event", "(d) object_removed"]
     rows = [("detector", [f"{k} (n={len(v)})" for k, v in cols.items()])]
     rows += [(n, [f"{(k := sum(f[i] for f in v))}/{len(v)} {k / len(v):.0%}" for v in cols.values()]) for i, n in enumerate(names)]
     return "\n".join(f"{n:30}" + "".join(f"{c:>19}" for c in cells) for n, cells in rows)
@@ -218,7 +226,7 @@ def score(url, cuts, clips) -> int:
     got = []
     for c in cuts:
         got.append((c, flags(triage(url, clips[c["video"]], c), c)))
-        print(f"{c['id']:34} route/NN/custody {''.join('1' if x else '0' for x in got[-1][1])}", flush=True)
+        print(f"{c['id']:34} route/NN/custody/removed {''.join('1' if x else '0' for x in got[-1][1])}", flush=True)
     print(report(got))
     return 0
 
