@@ -33,8 +33,8 @@ class Flags(unittest.TestCase):
         return {"route": route, "tracks": list(tracks), **kw}
 
     def test_route_and_custody(self):
-        self.assertEqual(flags(self.resp("vlm"), self.theft), (True, False, False))
-        self.assertEqual(flags(self.resp(custody=[{"type": "custody_change"}]), self.theft), (False, False, True))
+        self.assertEqual(flags(self.resp("vlm"), self.theft), (True, False, False, False))
+        self.assertEqual(flags(self.resp(custody=[{"type": "custody_change"}]), self.theft), (False, False, True, False))
 
     def test_nn_flag_needs_a_track_in_the_event_window(self):
         hit = self.resp(tracks=[self.track("pickup", 0.30, 0.60)])
@@ -43,6 +43,14 @@ class Flags(unittest.TestCase):
         self.assertFalse(flags(miss, self.theft)[1])
         # an ordinary cut has no event: any track in the cut counts
         self.assertTrue(flags(miss, CUTS[-1])[1])
+
+    def test_removed_needs_the_stolen_box_after_the_event_starts(self):
+        cut = {**self.theft, "object_box": [0.4, 0.4, 0.5, 0.5]}  # event starts 12 s into the cut
+        removed = lambda bbox, t: self.resp(removed=[{"bbox": bbox, "t_after": t}])
+        self.assertTrue(flags(removed([0.45, 0.45, 0.6, 0.6], 20), cut)[3])
+        self.assertFalse(flags(removed([0.6, 0.6, 0.7, 0.7], 20), cut)[3])  # somewhere else
+        self.assertFalse(flags(removed([0.45, 0.45, 0.6, 0.6], 5), cut)[3])  # before the event
+        self.assertTrue(flags(removed([0.6, 0.6, 0.7, 0.7], 5), CUTS[-1])[3])  # ordinary cut: any event
 
 
 class Ucf(unittest.TestCase):
