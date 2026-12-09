@@ -153,7 +153,7 @@ pub fn unletterbox(dets: Vec<PoseDet>, scale: f32, px: f32, py: f32) -> Vec<Pose
 /// Run pose on one frame: letterbox → session → shape-branched decode →
 /// NMS → back to source pixels.
 pub fn detect_pose(session: &Session, img: &RgbImage, conf: f32) -> Result<Vec<PoseDet>> {
-    let (input, scale, px, py) = crate::preprocess(img, crate::IMGSZ);
+    let (input, scale, px, py) = crate::preprocess(img);
     let outputs = session.run(ort::inputs!["images" => input.view()]?)?;
     let out = outputs["output0"].try_extract_tensor::<f32>()?;
     let shape = out.shape();

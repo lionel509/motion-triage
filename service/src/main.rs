@@ -170,15 +170,15 @@ fn iou(a: &Det, b: &Det) -> f32 {
     inter / (aa + ab - inter + 1e-6)
 }
 
-fn preprocess(img: &image::RgbImage, sz: u32) -> (Array4<f32>, f32, f32, f32) {
+fn preprocess(img: &image::RgbImage) -> (Array4<f32>, f32, f32, f32) {
     let (w, h) = (img.width() as f32, img.height() as f32);
-    let scale = (sz as f32 / w).min(sz as f32 / h);
+    let scale = (IMGSZ as f32 / w).min(IMGSZ as f32 / h);
     let nw = (w * scale).round() as u32;
     let nh = (h * scale).round() as u32;
     let resized = image::imageops::resize(img, nw, nh, FilterType::Triangle);
-    let pad_x = ((sz - nw) / 2) as f32;
-    let pad_y = ((sz - nh) / 2) as f32;
-    let mut t = Array4::<f32>::from_elem((1, 3, sz as usize, sz as usize), 114.0 / 255.0);
+    let pad_x = ((IMGSZ - nw) / 2) as f32;
+    let pad_y = ((IMGSZ - nh) / 2) as f32;
+    let mut t = Array4::<f32>::from_elem((1, 3, IMGSZ as usize, IMGSZ as usize), 114.0 / 255.0);
     for (x, y, px) in resized.enumerate_pixels() {
         let (cx, cy) = ((x + pad_x as u32) as usize, (y + pad_y as u32) as usize);
         t[[0, 0, cy, cx]] = px[0] as f32 / 255.0;
@@ -188,13 +188,8 @@ fn preprocess(img: &image::RgbImage, sz: u32) -> (Array4<f32>, f32, f32, f32) {
     (t, scale, pad_x, pad_y)
 }
 
-/// Square input side of a model, read from the model itself: TRIAGE_MODEL=models/yolo11m-1280.onnx just works.
-fn imgsz(session: &Session) -> u32 {
-    session.inputs[0].input_type.tensor_dimensions().and_then(|d| d.get(2)).filter(|&&n| n > 0).map_or(IMGSZ, |&n| n as u32)
-}
-
 fn detect_one(session: &Session, img: &image::RgbImage) -> Result<Vec<Det>> {
-    let (input, scale, px, py) = preprocess(img, imgsz(session));
+    let (input, scale, px, py) = preprocess(img);
     let outputs = session.run(ort::inputs!["images" => input.view()]?)?;
     let out = outputs["output0"].try_extract_tensor::<f32>()?;
     let shape = out.shape();
@@ -258,8 +253,8 @@ fn nms(mut dets: Vec<Det>) -> Vec<Det> {
     keep
 }
 
-/// `detect`, plus (TILES=1) the four overlapping quadrants run at twice the scale, merged by NMS: small
-/// people and bags the 640 letterbox shrinks away. ~5x the model time. A box a tile edge cut in two is dropped.
+/// `detect`, plus (TILES=1) the four overlapping quadrants (3/5 of the frame each) at 1.7x the scale, merged
+/// by NMS: small people and bags the 640 letterbox shrinks away. ~5x the model time. A box a tile edge cut in two is dropped.
 fn detect(session: &Session, img: &image::RgbImage) -> Result<Vec<Det>> {
     let mut dets = detect_one(session, img)?;
     if std::env::var("TILES").as_deref() != Ok("1") { return Ok(dets); }

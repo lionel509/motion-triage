@@ -6,7 +6,7 @@ from collections import Counter
 from pathlib import Path
 
 from meva_labels import raw_activities
-from theft_eval import UCF_FIXTURE, cuts_for, flags, report, ucf_cuts
+from theft_eval import UCF_FIXTURE, bag_seen, custody_on_bag, cuts_for, flags, report, ucf_cuts
 
 KPF = Path(__file__).resolve().parent.parent / "fixtures/real/meva_activities_theft.yml"
 STEM = "2018-03-15.14-50-00.14-55-00.school.G421"
@@ -52,6 +52,21 @@ class Flags(unittest.TestCase):
         self.assertFalse(flags(removed([0.45, 0.45, 0.6, 0.6], 5), cut)[3])  # before the event
         self.assertTrue(flags(removed([0.6, 0.6, 0.7, 0.7], 5), CUTS[-1])[3])  # ordinary cut: any event
         self.assertTrue(flags(removed([0.6, 0.6, 0.7, 0.7], 5), self.theft)[3])  # event but no object_box (UCF): any event
+
+
+class Bag(unittest.TestCase):
+    cut = {"start_frame": 600}
+    bag = {600: (100, 100, 140, 140), 606: (100, 100, 140, 140)}  # MEVA's box for the stolen bag, source pixels
+
+    def test_bag_seen_counts_annotated_frames_with_an_overlapping_detection(self):
+        # 1000x500 frame: frame 0 sees the bag (fractions of the frame), frame 1 only a far-off one
+        resp = [{"objects": [{"cls": 28, "box": [0.1, 0.2, 0.14, 0.28]}]}, {"objects": [{"cls": 28, "box": [0.8, 0.8, 0.9, 0.9]}]}]
+        self.assertEqual(bag_seen(self.cut, self.bag, resp, (1000, 500)), (1, 2))
+
+    def test_custody_counts_only_when_the_event_is_on_the_bag(self):
+        on = {"custody": [{"t": 0.0, "box": [105, 105, 145, 145]}]}
+        off = {"custody": [{"t": 0.0, "box": [600, 300, 640, 340]}]}
+        self.assertEqual((custody_on_bag(self.cut, self.bag, on), custody_on_bag(self.cut, self.bag, off)), (True, False))
 
 
 class Ucf(unittest.TestCase):

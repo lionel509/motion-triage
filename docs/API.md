@@ -171,11 +171,10 @@ replays a clip against it in real time and scores the predictions.
 
 ---
 
-**Small people and bags (env, both off by default).** The detector letterboxes a frame to
-the model's input side (640), so a 57 px person in 1080p is ~19 px. `TILES=1` also runs the
-four overlapping quadrants at twice the scale and merges them by NMS (~5x the model time:
-too slow for real-time pacing on a busy laptop, fine on a GPU). `TRIAGE_MODEL` may name a
-higher-resolution export (e.g. 1280); the input side is read from the model.
+**Small people and bags (`TILES=1`, off by default).** The detector letterboxes a frame to
+640, so a 57 px person in 1080p is ~19 px. `TILES=1` also runs the four overlapping
+quadrants (3/5 of the frame each) at 1.7x the scale and merges them by NMS. It costs ~5x the model time: too slow
+for real-time pacing on a laptop, fine on a GPU.
 
 ## The two-shot fast-exit pattern
 
