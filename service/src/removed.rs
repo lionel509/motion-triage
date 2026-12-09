@@ -63,10 +63,14 @@ impl Bg {
             if !c.ok || d < THR {
                 c.bg = if c.ok { std::array::from_fn(|i| c.bg[i] + a * (cur[i] - c.bg[i])) } else { cur };
                 (c.ok, c.since, c.clean) = (true, None, t);
-            } else { c.since.get_or_insert(t); }
+            } else if t - *c.since.get_or_insert(t) >= HOLD && !c.since.zip(c.hit).is_some_and(|(s, (hit, _))| s - hit <= GAP) {
+                // changed for good and no person just left it: the scene changed (lights, parked car), learn it
+                (c.bg, c.since, c.clean) = (cur, None, t);
+            }
         }
         // Changed blocks that started right after a person left; a blob is reported once all of it has held.
         let cand: Vec<bool> = self.cells.iter().map(|c| c.since.zip(c.hit).is_some_and(|(s, (hit, _))| s - hit <= GAP)).collect();
+        let fresh = |k: usize| Cell { bg: sum[k].map(|v| v / n[k].max(1.0)), ok: true, clean: t, ..Default::default() };
         let mut seen = vec![false; GW * GH];
         let mut out = vec![];
         for s in (0..cand.len()).filter(|&k| cand[k]) {
@@ -80,7 +84,11 @@ impl Bg {
                 let next = [(x > 0).then(|| k - 1), (x + 1 < GW).then(|| k + 1), (y > 0).then(|| k - GW), (y + 1 < GH).then(|| k + GW)];
                 for j in next.into_iter().flatten().filter(|&j| cand[j] && !std::mem::replace(&mut seen[j], true)) { blob.push(j); }
             }
-            if !BLOCKS.contains(&blob.len()) || !blob.iter().all(|&k| t - self.cells[k].since.unwrap_or(t) >= HOLD) { continue; }
+            if blob.len() < *BLOCKS.start() || !blob.iter().all(|&k| t - self.cells[k].since.unwrap_or(t) >= HOLD) { continue; }
+            if blob.len() > *BLOCKS.end() { // too big for an object: the scene changed, learn it
+                for &k in &blob { self.cells[k] = fresh(k); }
+                continue;
+            }
             let (xs, ys): (Vec<_>, Vec<_>) = blob.iter().map(|&k| (k % GW, k / GW)).unzip();
             let (x1, y1) = (*xs.iter().min().unwrap(), *ys.iter().min().unwrap());
             let (x2, y2) = (*xs.iter().max().unwrap() + 1, *ys.iter().max().unwrap() + 1);
@@ -88,11 +96,9 @@ impl Bg {
             if (y1.saturating_sub(1)..(y2 + 1).min(GH)).any(|y| (x1.saturating_sub(1)..(x2 + 1).min(GW)).any(|x| covered[y * GW + x])) { continue; }
             let t_before = blob.iter().map(|&k| self.cells[k].clean).fold(f64::MAX, f64::min);
             if t_before - self.t0 < WARM { continue; }
-            let mut who: Vec<usize> = blob.iter().filter_map(|&k| self.cells[k].hit.map(|h| h.1)).collect();
-            who.sort_unstable();
-            let person = who.chunk_by(|a, b| a == b).max_by_key(|g| g.len()).map_or(0, |g| g[0]);
+            let person = blob.iter().filter_map(|&k| self.cells[k].hit).max_by(|a, b| a.0.total_cmp(&b.0)).map_or(0, |h| h.1);
             out.push(Removed { kind: "object_removed", bbox: [x1 as f32 / GW as f32, y1 as f32 / GH as f32, x2 as f32 / GW as f32, y2 as f32 / GH as f32], person, t_before, t_after: t });
-            for &k in &blob { self.cells[k] = Cell { bg: sum[k].map(|v| v / n[k].max(1.0)), ok: true, clean: t, ..Default::default() }; }
+            for &k in &blob { self.cells[k] = fresh(k); }
         }
         out
     }
