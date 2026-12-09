@@ -1,9 +1,12 @@
 """python -m unittest discover -s training (run by ./presubmit)"""
+import json
+import re
 import unittest
+from collections import Counter
 from pathlib import Path
 
 from meva_labels import raw_activities
-from theft_eval import cuts_for, flags
+from theft_eval import UCF_FIXTURE, cuts_for, flags, report, ucf_cuts
 
 KPF = Path(__file__).resolve().parent.parent / "fixtures/real/meva_activities_theft.yml"
 STEM = "2018-03-15.14-50-00.14-55-00.school.G421"
@@ -40,6 +43,33 @@ class Flags(unittest.TestCase):
         self.assertFalse(flags(miss, self.theft)[1])
         # an ordinary cut has no event: any track in the cut counts
         self.assertTrue(flags(miss, CUTS[-1])[1])
+
+
+class Ucf(unittest.TestCase):
+    def test_fixture_is_the_44_theft_test_videos_and_enough_normals(self):
+        fx = json.loads(UCF_FIXTURE.read_text())
+        self.assertEqual(Counter(s.rstrip("0123456789_x") for s in fx["theft"]),
+                         {"Shoplifting": 21, "Burglary": 13, "Stealing": 5, "Robbery": 5})
+        self.assertEqual(fx["theft"]["Burglary021_x264"], [60, 200, 840, 1340])  # two annotated windows
+        self.assertGreaterEqual(len(fx["normal"]), 60)  # some are under 30 s and drop out
+
+    def test_theft_cut_per_window_12s_lead_slid_back_to_fit_the_video(self):
+        cuts = ucf_cuts("Burglary021_x264", [60, 200, 840, 1340], 100)  # 100 s = 3000 frames
+        self.assertEqual([(c["start_frame"], c["event"], c["cls"]) for c in cuts],
+                         [(0, [60, 200], "Burglary"), (480, [840, 1340], "Burglary")])
+        self.assertEqual(ucf_cuts("Burglary021_x264", [1100, 1180], 40)[0]["start_frame"], 300)  # 40 s video
+        self.assertEqual(ucf_cuts("Burglary021_x264", [60, 200], 20), [])  # shorter than one cut
+
+    def test_normal_gets_its_middle_30s(self):
+        (c,) = ucf_cuts("Normal_Videos_003_x264", [], 90)
+        self.assertEqual((c["kind"], c["start_frame"], c["end_frame"]), ("ordinary", 900, 1800))
+
+    def test_report_has_a_column_per_class_and_the_normals(self):
+        t = lambda cls, f: ({"kind": "theft", "cls": cls}, f)
+        got = [t("Robbery", (1, 0, 0)), t("Robbery", (0, 0, 0)), t("Stealing", (1, 1, 0)), ({"kind": "ordinary"}, (0, 0, 1))]
+        rows = [re.findall(r"\d+/\d+", l) for l in report(got).splitlines()]
+        self.assertEqual(rows[1], ["1/2", "1/1", "2/3", "0/1"])  # Robbery, Stealing, all theft, ordinary
+        self.assertEqual(rows[3], ["0/2", "0/1", "0/3", "1/1"])
 
 
 if __name__ == "__main__":
