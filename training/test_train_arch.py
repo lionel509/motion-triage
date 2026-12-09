@@ -31,7 +31,7 @@ class ArchExport(unittest.TestCase):
                     r = subprocess.run(
                         [sys.executable, HERE / "train.py", "--corpus", f"{d}/corpus.jsonl",
                          "--labels-csv", f"{d}/labels.csv", "--seq-len", "48", "--epochs", "1",
-                         "--device", "cpu", "--arch", arch, "--out", out, *extra],
+                         "--device", "cpu", "--holdout-cuts", "", "--arch", arch, "--out", out, *extra],
                         capture_output=True, text=True)
                     self.assertEqual(r.returncode, 0, r.stderr[-800:])
                     meta = json.loads(Path(f"{out}.classes.json").read_text())
