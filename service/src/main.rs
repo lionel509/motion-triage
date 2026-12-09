@@ -29,6 +29,7 @@ mod draw;
 mod identity;
 mod path;
 mod pose;
+mod removed;
 mod sus;
 
 const IMGSZ: u32 = 640;
