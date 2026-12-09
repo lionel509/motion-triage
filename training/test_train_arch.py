@@ -25,13 +25,13 @@ class ArchExport(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             subprocess.run([sys.executable, HERE / "gen_synth_corpus.py", "--out", d],
                            check=True, capture_output=True)
-            for arch, extra in (("tcn", []), ("transformer", ["--pretrain-epochs", "1"])):
+            for arch in ("tcn", "transformer"):
                 with self.subTest(arch=arch):
                     out = Path(d) / f"{arch}.onnx"
                     r = subprocess.run(
                         [sys.executable, HERE / "train.py", "--corpus", f"{d}/corpus.jsonl",
                          "--labels-csv", f"{d}/labels.csv", "--seq-len", "48", "--epochs", "1",
-                         "--device", "cpu", "--holdout-cuts", "", "--arch", arch, "--out", out, *extra],
+                         "--device", "cpu", "--holdout-cuts", "", "--arch", arch, "--out", out],
                         capture_output=True, text=True)
                     self.assertEqual(r.returncode, 0, r.stderr[-800:])
                     meta = json.loads(Path(f"{out}.classes.json").read_text())
