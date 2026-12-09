@@ -755,6 +755,9 @@ struct TriageResult { decision: String, route: String, reason: String, detect_ms
     // Carried-object hand-overs (custody.rs); absent when nothing changed hands.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     custody: Vec<custody::Custody>,
+    // Stable background that changed after a person covered it (removed.rs); absent when none did.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    removed: Vec<removed::Removed>,
     tracks: Vec<TrackVerdict> }
 
 /// Compact raw-NN summary the operator reads directly — no sentence-building.
@@ -1143,7 +1146,7 @@ fn run_triage(session: &Session, frames: &[image::RgbImage], meta: &ZonesMeta,
               reid: Option<&identity::ReidCtx>, face: Option<&identity::FaceCtx>,
               id_cfg: &identity::IdentityConfig, id_on: bool) -> Result<TriageResult> {
     if frames.is_empty() {
-        return Ok(TriageResult { decision: "dismiss".into(), route: "dismiss".into(), reason: "no_person".into(), detect_ms: 0, frames: 0, summary: "0 ppl".into(), active_window: None, custody: vec![], tracks: vec![] });
+        return Ok(TriageResult { decision: "dismiss".into(), route: "dismiss".into(), reason: "no_person".into(), detect_ms: 0, frames: 0, summary: "0 ppl".into(), active_window: None, custody: vec![], removed: vec![], tracks: vec![] });
     }
     let (w, h) = (frames[0].width() as f32, frames[0].height() as f32);
     let t0 = Instant::now();
@@ -1328,6 +1331,14 @@ fn run_triage(session: &Session, frames: &[image::RgbImage], meta: &ZonesMeta,
     }
     let secs = clip_seconds as f64 / frames.len() as f64;
     let custody = custody::detect(&tracks, frames.len(), |fi| (fi as f64 * secs * 100.0).round() / 100.0);
+    let removed = {
+        let mut by_frame = vec![Vec::new(); frames.len()];
+        for t in tracks.iter().filter(|t| t.cls == PERSON_CLASS || is_vehicle(t.cls)) {
+            for (&f, b) in t.frame_idxs.iter().zip(&t.boxes) { by_frame[f].push((t.id, *b)); }
+        }
+        let mut bg = removed::Bg::default();
+        frames.iter().zip(&by_frame).enumerate().flat_map(|(f, (img, b))| bg.step(img, b, f as f64 * secs)).collect()
+    };
     let event = if decisions.iter().any(|d| *d == Decision::Alert) || !custody.is_empty() { Decision::Alert } else { Decision::Dismiss };
     // Event route = the most severe track route (alert > vlm > dismiss).
     let event_route = verdicts.iter()
@@ -1361,7 +1372,7 @@ fn run_triage(session: &Session, frames: &[image::RgbImage], meta: &ZonesMeta,
         }
     };
     Ok(TriageResult { decision: event.as_str().into(), route: event_route.as_str().into(),
-        reason, detect_ms: det_ms, frames: frames.len(), summary, active_window, custody, tracks: verdicts })
+        reason, detect_ms: det_ms, frames: frames.len(), summary, active_window, custody, removed, tracks: verdicts })
 }
 
 fn build_session(model: &str) -> Result<Session> {
@@ -1464,7 +1475,7 @@ async fn triage_endpoint(State(st): State<AppState>, mut mp: Multipart) -> Json<
 // Per-camera tracker state; history is capped at LIVE_WINDOW_S (bounded memory).
 const LIVE_WINDOW_S: f64 = 5.0;
 #[derive(Default)]
-struct LiveCam { tracks: Vec<Track>, next_id: usize,
+struct LiveCam { tracks: Vec<Track>, next_id: usize, bg: removed::Bg,
     // times[k] = capture time of frame index base + k (retained frames only)
     base: usize, times: Vec<f64> }
 
@@ -1493,7 +1504,8 @@ fn live_step(cam: &mut LiveCam, session: &Session, pm: Option<&path::PathModel>,
         let box_ = [b.x1 / w, b.y1 / h, b.x2 / w, b.y2 / h].map(|v| ((v as f64) * 1e4).round() / 1e4);
         serde_json::json!({"id": tr.id, "box": box_, "path": path})
     }).collect();
-    Ok(serde_json::json!({"t": t, "tracks": tracks}))
+    let boxes: Vec<_> = cam.tracks.iter().filter(|tr| (tr.cls == PERSON_CLASS || is_vehicle(tr.cls)) && tr.last_frame == fi).map(|tr| (tr.id, tr.last)).collect();
+    Ok(serde_json::json!({"t": t, "tracks": tracks, "removed": cam.bg.step(img, &boxes, t)}))
 }
 
 async fn live_endpoint(State(st): State<AppState>, mut mp: Multipart) -> Json<serde_json::Value> {
