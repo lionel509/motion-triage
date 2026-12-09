@@ -117,6 +117,12 @@ mod tests {
     }
 
     #[test]
+    fn event_carries_the_objects_box_at_that_moment() {
+        // the bag starts moving at frame 15 (center x 560, 40x40)
+        assert_eq!(detect(&theft(29), 40, T)[0].box_, [540.0, 580.0, 580.0, 620.0]);
+    }
+
+    #[test]
     fn custody_change_when_object_vanishes_next_to_non_owner() {
         let ev = detect(&theft(14), 40, T);
         assert_eq!(ev.len(), 1, "{ev:?}");
