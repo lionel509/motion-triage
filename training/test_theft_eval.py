@@ -59,6 +59,7 @@ class Ucf(unittest.TestCase):
                          [(0, [60, 200], "Burglary"), (480, [840, 1340], "Burglary")])
         self.assertEqual(ucf_cuts("Burglary021_x264", [1100, 1180], 40)[0]["start_frame"], 300)  # 40 s video
         self.assertEqual(ucf_cuts("Burglary021_x264", [60, 200], 20), [])  # shorter than one cut
+        self.assertEqual(ucf_cuts("Shoplifting033_x264", [630, 750], 29.97)[0]["start_frame"], 0)  # 899 frames: 1 short is fine
 
     def test_normal_gets_its_middle_30s(self):
         (c,) = ucf_cuts("Normal_Videos_003_x264", [], 90)

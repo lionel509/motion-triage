@@ -13,17 +13,28 @@ top-level ``custody`` list is non-empty (#10).
     python training/theft_eval.py --select /tmp/s3_list.txt --exclude <clips the NN trained on> ...
     python training/theft_eval.py --clips "$(mktemp -d ~/.cache/meva-theft.XXXX)" --url http://localhost:8097
 
+A second test set (#16), scoring only: the UCF-Crime temporal test split (44 Shoplifting/Burglary/Stealing/
+Robbery videos with annotated windows, plus normal videos), listed in fixtures/ucf_crime_test.json (ids and
+frame windows only). The videos are read member by member out of the 103 GB zip over HTTP Range::
+
+    python training/theft_eval.py --ucf "$(mktemp -d ~/.cache/ucf-crime.XXXX)" --url http://localhost:8097
+
+UCF-Crime states no licence and is scraped footage: score on it, never train on it, never commit its frames.
 Attribution: MEVA (Kitware/IARPA), CC BY 4.0.
 """
 from __future__ import annotations
 
 import argparse
+import functools
+import io
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import urllib.request
+import zipfile
 from pathlib import Path
 
 from fetch_meva import BUCKET
@@ -41,6 +52,8 @@ EVERYDAY = {"person_talks_to_person", "person_texts_on_phone", "person_talks_on_
 NN_FLAGS = {"pickup", "carrying", "theft"}
 FPS, CUT, LEAD, CLIP = 30, 30 * 30, 12 * 30, 300 * 30
 CUTS_FILE = Path(__file__).resolve().parent.parent / "fixtures/theft_cuts.json"
+UCF_FIXTURE = CUTS_FILE.with_name("ucf_crime_test.json")
+UCF_ZIP = "https://www.crcv.ucf.edu/data1/chenchen/UCF_Crimes.zip"
 
 
 def events(acts) -> list[tuple[int, int]]:
@@ -101,6 +114,71 @@ def fetch(stem, clips: Path) -> Path | None:
     return dest
 
 
+class RangeFile(io.RawIOBase):
+    """Seekable read-only view of a URL that serves byte ranges, so zipfile can pull single members."""
+
+    def __init__(self, url):
+        self.url, self.pos = url, 0
+        self.size = int(urllib.request.urlopen(urllib.request.Request(url, method="HEAD")).headers["Content-Length"])
+
+    seekable = readable = lambda self: True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, off, whence=0):
+        self.pos = (off, self.pos + off, self.size + off)[whence]
+        return self.pos
+
+    def read(self, n=-1):
+        end = self.size if n < 0 else min(self.pos + n, self.size)
+        if self.pos >= end:
+            return b""
+        data = urllib.request.urlopen(urllib.request.Request(self.url, headers={"Range": f"bytes={self.pos}-{end - 1}"}), timeout=120).read()
+        self.pos += len(data)
+        return data
+
+
+@functools.cache
+def ucf_zip():
+    zf = zipfile.ZipFile(RangeFile(UCF_ZIP))
+    return zf, {Path(n).name: n for n in zf.namelist()}
+
+
+def fetch_ucf(stem, root: Path) -> Path:
+    dest = root / f"{stem}.mp4"
+    if not dest.exists():
+        zf, member = ucf_zip()
+        with zf.open(member[dest.name]) as src, open(f"{dest}.part", "wb") as out:
+            shutil.copyfileobj(src, out, 1 << 23)  # 8 MB per range request
+        Path(f"{dest}.part").rename(dest)
+    return dest
+
+
+def ucf_cuts(stem, wins, dur) -> list[dict]:
+    """A theft cut per annotated window (12 s lead, slid back if the video ends first); a normal video gets its middle 30 s."""
+    last = int(dur * FPS) - CUT  # latest start that still leaves 30 s
+    cut = lambda kind, start, **kw: {"id": f"{stem.removesuffix('_x264')}_{start // FPS}s", "kind": kind, "video": stem,
+                                     "start_frame": start, "end_frame": start + CUT, **kw}
+    if last < -FPS // 2:  # up to 0.5 s short still gives the 145+ frames /triage needs
+        return []
+    last = max(last, 0)
+    if not wins:
+        return [cut("ordinary", last // 2)]
+    return [cut("theft", max(0, min(f0 - LEAD, last)), cls=re.match(r"[A-Za-z]+", stem)[0], event=[f0, f1])
+            for f0, f1 in zip(wins[::2], wins[1::2])]
+
+
+def ucf(root) -> tuple[list[dict], dict]:
+    fx = json.loads(UCF_FIXTURE.read_text())
+    cuts, clips = [], {}
+    for stem, wins in {**fx["theft"], **dict.fromkeys(fx["normal"], [])}.items():
+        clips[stem] = fetch_ucf(stem, Path(root))
+        dur = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", clips[stem]])
+        cuts += ucf_cuts(stem, wins, float(dur))
+    return cuts, clips
+
+
 def triage(url, clip: Path, cut) -> dict:
     import requests
     for q in (4, 8, 12, 20):  # ffmpeg q4 ~ PIL q75; step down only if 150 frames pass /triage's 64 MB limit (#8)
@@ -122,10 +200,34 @@ def triage(url, clip: Path, cut) -> dict:
     return r
 
 
+def report(got) -> str:
+    """One row per detector, one column per theft class, all theft, and the ordinary cuts: flagged/total."""
+    cols = {}
+    for c, f in got:
+        cols.setdefault(c.get("cls", c["kind"]), []).append(f)
+        if "cls" in c:
+            cols.setdefault("all theft", []).append(f)
+    cols = dict(sorted(cols.items(), key=lambda kv: (kv[0] == "ordinary", kv[0])))
+    names = ["(a) /triage route != dismiss", "(b) NN pickup/carrying/theft", "(c) custody-change event"]
+    rows = [("detector", [f"{k} (n={len(v)})" for k, v in cols.items()])]
+    rows += [(n, [f"{(k := sum(f[i] for f in v))}/{len(v)} {k / len(v):.0%}" for v in cols.values()]) for i, n in enumerate(names)]
+    return "\n".join(f"{n:30}" + "".join(f"{c:>19}" for c in cells) for n, cells in rows)
+
+
+def score(url, cuts, clips) -> int:
+    got = []
+    for c in cuts:
+        got.append((c, flags(triage(url, clips[c["video"]], c), c)))
+        print(f"{c['id']:34} route/NN/custody {''.join('1' if x else '0' for x in got[-1][1])}", flush=True)
+    print(report(got))
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", default="http://localhost:8097")
     ap.add_argument("--clips", help="dir for the downloaded 5-minute clips (reused on re-runs)")
+    ap.add_argument("--ucf", metavar="DIR", help="score the UCF-Crime test split instead; videos cached in DIR")
     ap.add_argument("--cuts", default=str(CUTS_FILE))
     ap.add_argument("--kpf-root", default="data/meva-data-repo/annotation")
     ap.add_argument("--select", metavar="S3_LIST", help="write the cut list instead of scoring")
@@ -136,6 +238,11 @@ def main() -> int:
         Path(a.cuts).write_text("[\n" + ",\n".join(json.dumps(c) for c in cuts) + "\n]\n")
         print(f"{len(cuts)} cuts -> {a.cuts}")
         return 0
+    if a.ucf:
+        cuts, clips = ucf(a.ucf)
+        print(f"UCF-Crime test split: {sum(c['kind'] == 'theft' for c in cuts)} theft windows in "
+              f"{len({c['video'] for c in cuts if c['kind'] == 'theft'})} videos, {sum(c['kind'] == 'ordinary' for c in cuts)} normal cuts")
+        return score(a.url, cuts, clips)
 
     ann = [p for p in Path(a.kpf_root).rglob("*activities.yml") if THEFT in p.read_text(errors="ignore")]
     n_ann = sum(len(events(raw_activities(p))) for p in ann)
@@ -144,18 +251,7 @@ def main() -> int:
     cuts = [c for c in cuts if clips[c["video"]]]
     th = [c for c in cuts if c["kind"] == "theft"]
     print(f"{THEFT} events: {n_ann} in the MEVA annotations ({len(ann)} clips), {len(th)} fetched")
-    got = []
-    for c in cuts:
-        got.append((c, flags(triage(a.url, clips[c["video"]], c), c)))
-        print(f"{c['id']:34} route/NN/custody {''.join('1' if x else '0' for x in got[-1][1])}", flush=True)
-    names = ["(a) /triage route != dismiss", "(b) NN pickup/carrying/theft", "(c) custody-change event"]
-    t = [f for c, f in got if c["kind"] == "theft"]
-    o = [f for c, f in got if c["kind"] == "ordinary"]
-    print(f"{'detector':30} theft recall   ordinary flag rate (n={len(o)})")
-    for i, name in enumerate(names):
-        ti, oi = sum(f[i] for f in t), sum(f[i] for f in o)
-        print(f"{name:30} {ti}/{len(t)} {ti / max(len(t), 1):4.0%}      {oi}/{len(o)} {oi / max(len(o), 1):4.0%}")
-    return 0
+    return score(a.url, cuts, clips)
 
 
 if __name__ == "__main__":
