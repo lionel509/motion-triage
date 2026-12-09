@@ -111,6 +111,13 @@ know the camera's native resolution.
   at least `vlm` (reason `custody_change` if nothing else fired) and changes no
   other routing. Objects use a 0.10 confidence floor (people 0.30): the bags in
   the MEVA theft cuts score low. Track ids of objects and people share one counter.
+- `removed` — top-level list of removed-object events, absent when none:
+  `{ "type": "object_removed", "bbox": [x1, y1, x2, y2], "person": <track id>,
+  "t_before": <s>, "t_after": <s> }`. No detector class is involved: a background
+  block that was stable, changed within 1 s of a person's box leaving it, stayed
+  changed for 3 s and has no person next to it. `bbox` is in frame fractions: crop
+  that box from a frame before `t_before` and after `t_after` to see what changed
+  (taken, or left). Informational: it changes no routing. Fired once per region.
 
 ### Suspicion scoring
 
@@ -146,8 +153,11 @@ frame of a camera.
 ```json
 { "t": 12.4, "tracks": [
   { "id": 3, "box": [0.41, 0.30, 0.47, 0.62],
-    "path": { "next_1s": [0.44, 0.63], "surprise": 0.21 } } ] }
+    "path": { "next_1s": [0.44, 0.63], "surprise": 0.21 } } ],
+  "removed": [] }
 ```
+
+`removed` is the same list as in `/triage` (capture times in `t`), for this frame only.
 
 `tracks` lists the people seen in this frame (`box` = `[x1, y1, x2, y2]`, frame
 fractions). `path` is `null` until the track is 0.8 s old, or when `PATH_MODEL`
