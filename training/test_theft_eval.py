@@ -51,6 +51,7 @@ class Flags(unittest.TestCase):
         self.assertFalse(flags(removed([0.6, 0.6, 0.7, 0.7], 20), cut)[3])  # somewhere else
         self.assertFalse(flags(removed([0.45, 0.45, 0.6, 0.6], 5), cut)[3])  # before the event
         self.assertTrue(flags(removed([0.6, 0.6, 0.7, 0.7], 5), CUTS[-1])[3])  # ordinary cut: any event
+        self.assertTrue(flags(removed([0.6, 0.6, 0.7, 0.7], 5), self.theft)[3])  # event but no object_box (UCF): any event
 
 
 class Ucf(unittest.TestCase):
@@ -75,10 +76,11 @@ class Ucf(unittest.TestCase):
 
     def test_report_has_a_column_per_class_and_the_normals(self):
         t = lambda cls, f: ({"kind": "theft", "cls": cls}, f)
-        got = [t("Robbery", (1, 0, 0)), t("Robbery", (0, 0, 0)), t("Stealing", (1, 1, 0)), ({"kind": "ordinary"}, (0, 0, 1))]
+        got = [t("Robbery", (1, 0, 0, 0)), t("Robbery", (0, 0, 0, 1)), t("Stealing", (1, 1, 0, 0)), ({"kind": "ordinary"}, (0, 0, 1, 1))]
         rows = [re.findall(r"\d+/\d+", l) for l in report(got).splitlines()]
         self.assertEqual(rows[1], ["1/2", "1/1", "2/3", "0/1"])  # Robbery, Stealing, all theft, ordinary
         self.assertEqual(rows[3], ["0/2", "0/1", "0/3", "1/1"])
+        self.assertEqual(rows[4], ["1/2", "0/1", "1/3", "1/1"])  # (d) object_removed
 
 
 if __name__ == "__main__":
