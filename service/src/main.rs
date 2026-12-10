@@ -253,6 +253,11 @@ fn nms(mut dets: Vec<Det>) -> Vec<Det> {
     keep
 }
 
+/// A tile box with an edge on the seam (the tile's inner edge at `inner`) was cut in two by it.
+fn on_seam(d: &Det, inner: (f32, f32), _tile: (f32, f32)) -> bool {
+    (d.x2 - inner.0).abs() <= 2.0 || (d.x1 - inner.0).abs() <= 2.0 || (d.y2 - inner.1).abs() <= 2.0 || (d.y1 - inner.1).abs() <= 2.0
+}
+
 /// `detect`, plus (TILES=1) the four overlapping quadrants (3/5 of the frame each) at 1.7x the scale, merged
 /// by NMS: small people and bags the 640 letterbox shrinks away. ~5x the model time. A box a tile edge cut in two is dropped.
 fn detect(session: &Session, img: &image::RgbImage) -> Result<Vec<Det>> {
@@ -264,7 +269,7 @@ fn detect(session: &Session, img: &image::RgbImage) -> Result<Vec<Det>> {
         let tile = image::imageops::crop_imm(img, x, y, tw, th).to_image();
         let (inner_x, inner_y) = ((if x == 0 { tw } else { 0 }) as f32, (if y == 0 { th } else { 0 }) as f32);
         dets.extend(detect_one(session, &tile)?.into_iter()
-            .filter(|d| (d.x2 - inner_x).abs() > 2.0 && (d.x1 - inner_x).abs() > 2.0 && (d.y2 - inner_y).abs() > 2.0 && (d.y1 - inner_y).abs() > 2.0)
+            .filter(|d| !on_seam(d, (inner_x, inner_y), (tw as f32, th as f32)))
             .map(|d| Det { x1: d.x1 + x as f32, x2: d.x2 + x as f32, y1: d.y1 + y as f32, y2: d.y2 + y as f32, ..d }));
     }
     Ok(nms(dets))
