@@ -16,6 +16,10 @@ Usage
     python training/train.py --corpus corpus.jsonl --weak-from-task-category \
         --out models/behavior.onnx
 
+    # 4.8M-param transformer (#18):
+    python training/train.py --corpus corpus.jsonl --labels-csv labels.csv \
+        --seq-len 48 --arch transformer --lr 3e-4 --batch 128 --epochs 150 --out models/behavior.onnx
+
     # smoke the full loop on synthetic data (no cameras needed):
     python training/gen_synth_corpus.py --out /tmp/synth
     python training/train.py --corpus /tmp/synth/corpus.jsonl \
@@ -50,6 +54,7 @@ import hashlib
 import json
 import re
 import sys
+import time
 from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -137,6 +142,8 @@ def main() -> int:
         Path(__file__).resolve().parent.parent / "fixtures" / "theft_cuts.json"),
                    help="test-cut list (#9); tracks overlapping a cut, on any "
                         "camera, never train ('' = off)")
+    p.add_argument("--arch", default="tcn", choices=["tcn", "transformer"],
+                   help="tcn = v1.3's 90k-param conv net; transformer = ~4.8M params")
     p.add_argument("--seq-len", type=int, default=16)
     p.add_argument("--min-joint-conf", type=float, default=0.0)
     p.add_argument("--min-visibility", type=float, default=0.25)
@@ -176,6 +183,8 @@ def main() -> int:
     try:
         import torch
         import torch.nn as nn
+        # the fused eval kernel (_transformer_encoder_layer_fwd) doesn't export to ONNX
+        torch.backends.mha.set_fastpath_enabled(False)
     except ImportError:
         print("error: PyTorch required for training — pip install torch", file=sys.stderr)
         return 2
@@ -193,7 +202,7 @@ def main() -> int:
     held = [0]
 
     def keep(rec):
-        out = _in_cuts(rec, cuts)
+        out = bool(cuts) and _in_cuts(rec, cuts)  # synth frames have no frame_index
         held[0] += out
         return not out
 
@@ -265,7 +274,23 @@ def main() -> int:
             z = self.net(x).squeeze(-1)
             return self.head(z)
 
-    model = TemporalConvNet(len(classes)).to(device)
+    class PoseTransformer(nn.Module):
+        # ~4.8M params: one token per frame (17 joints x C -> 256), 6 pre-LN layers.
+        def __init__(self, n_classes: int, d: int = 256):
+            super().__init__()
+            self.embed = nn.Linear(17 * n_channels, d)
+            self.pos = nn.Parameter(torch.randn(1, args.seq_len, d) * 0.02)
+            layer = nn.TransformerEncoderLayer(d, 8, 4 * d, 0.1, batch_first=True, norm_first=True)
+            self.enc = nn.TransformerEncoder(layer, 6, enable_nested_tensor=False)
+            self.norm = nn.LayerNorm(d)
+            self.head = nn.Linear(d, n_classes)
+
+        def forward(self, x):  # x: [B, T, 17, C]
+            return self.head(self.norm(self.enc(self.embed(x.flatten(2)) + self.pos)).mean(1))
+
+    model = (PoseTransformer if args.arch == "transformer" else TemporalConvNet)(len(classes)).to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"model {args.arch}: {n_params:,} params")
 
     # Class-imbalance weights. Raw inverse-frequency (len/count) is unstable:
     # an intrusion-grade class with 1 of 6000 samples gets a ~6000x weight and
@@ -298,7 +323,13 @@ def main() -> int:
         weight=torch.tensor(cw, dtype=torch.float32, device=device),
         label_smoothing=args.label_smoothing,
     )
-    opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+    sched = None
+    if args.arch == "transformer":
+        opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.05)
+        sched = torch.optim.lr_scheduler.OneCycleLR(
+            opt, args.lr, total_steps=args.epochs * math.ceil(len(xtr) / args.batch), pct_start=0.1)
+    else:
+        opt = torch.optim.Adam(model.parameters(), lr=args.lr)
 
     # ---- Train --------------------------------------------------------------
     # ---- Train-time skeleton augmentation (different angles + lighting) -----
@@ -392,7 +423,11 @@ def main() -> int:
             opt.zero_grad()
             loss = crit(model(xb), yb)
             loss.backward()
+            if sched:
+                nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
+            if sched:
+                sched.step()
             total += float(loss) * len(idx)
         # Best-checkpoint selection: keep the weights from the epoch with the
         # best val macro-F1, not whatever the last epoch lands on (Dropout +
@@ -447,6 +482,16 @@ def main() -> int:
         print(f"  {c:<12} P {m['precision']:.2f}  R {m['recall']:.2f}  "
               f"F1 {m['f1']:.2f}  (n={m['support']})")
 
+    xb1, calls = xva[:1].to(device), 200  # batch-1 latency, the service's per-track call
+    with torch.no_grad():
+        for i in range(20 + calls):
+            if i == 20:
+                device.startswith("cuda") and torch.cuda.synchronize()
+                t0 = time.perf_counter()
+            model(xb1)
+        device.startswith("cuda") and torch.cuda.synchronize()
+    print(f"NN latency: {(time.perf_counter() - t0) / calls * 1e3:.2f} ms/call (batch 1, {device})")
+
     # ---- Export: ONNX + sidecars (the Rust-facing contract) -----------------
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -499,6 +544,8 @@ def main() -> int:
         "min_joint_conf": args.min_joint_conf,
         "label_source": ("csv" if args.labels_csv else "weak_task_category"),
         "best_epoch": best_epoch,
+        "arch": args.arch,
+        "params": n_params,
         "class_weight": args.class_weight,
         "label_smoothing": args.label_smoothing,
     }, indent=2))
