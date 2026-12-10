@@ -193,6 +193,18 @@ mod tests {
         assert_eq!((tracks.len(), tracks[0].last_frame), (1, 3));
     }
 
+    // The patch is the last resort, after both of the tracker's passes: a detection the bag's track can
+    // reach by distance (it jumped past its old box) is the same bag, not a second one beside the followed patch.
+    #[test]
+    fn detection_beats_patch_when_both_could_claim_the_track() {
+        let jumped = Det { x1: 195.0, x2: 235.0, ..bag_det() };
+        let imgs: Vec<_> = (0..6).map(|_| scene(true)).collect();
+        let dets: Vec<Vec<Det>> = (0..6).map(|f| vec![if f == 4 { jumped } else { bag_det() }]).collect();
+        let tracks = crate::track(&dets, &[], &identity::IdentityConfig::default(), false, &imgs);
+        assert_eq!(tracks.len(), 1, "one bag");
+        assert_eq!(tracks[0].boxes[4].x1, 195.0);
+    }
+
     // The owner stands at the bag for frames 0-9, a thief walks up at 20 and the bag is gone from 25; the
     // detector only ever saw it in frames 0-3, so without the patch it ends at 3 with nobody around.
     #[test]
