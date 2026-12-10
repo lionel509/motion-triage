@@ -26,6 +26,9 @@ fn gray(img: &RgbImage, b: [f32; 4]) -> (GrayImage, u32, u32) {
     (imageops::grayscale(&imageops::crop_imm(img, x, y, w, h).to_image()), x, y)
 }
 
+/// Two sightings of an object that stayed put: a patch cut from the second is the object at rest.
+pub fn rest(a: &Det, b: &Det) -> bool { dist(a, b) < SHIFT * b.h() }
+
 /// The template a missed object is followed by: its box, in gray.
 pub fn patch(img: &RgbImage, b: &Det) -> GrayImage { gray(img, [b.x1, b.y1, b.x2, b.y2]).0 }
 
