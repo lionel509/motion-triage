@@ -366,12 +366,13 @@ fn track_step(tracks: &mut Vec<Track>, next_id: &mut usize, fi: usize, dets: &[D
         let seen = best.1 != usize::MAX;
         let Some(d) = (if seen { used[best.1] = true; Some(dets[best.1]) }
             else { t.tpl.as_ref().zip(img).and_then(|(p, im)| custody::follow(im, p, &t.last)) }) else { continue };
+        let at_rest = custody::rest(&t.last, &d);
         t.last = d; t.last_frame = fi;
         t.centers.push((d.cx(), d.cy())); t.heights.push(d.h());
         t.frame_idxs.push(fi);
         t.boxes.push(d);
         t.color_sigs.push(sig_at(best.1).unwrap_or_default());
-        if seen && custody::is_carried(t.cls) { t.tpl = img.map(|im| custody::patch(im, &d)); }
+        if seen && custody::is_carried(t.cls) { t.tpl = img.filter(|_| at_rest).map(|im| custody::patch(im, &d)); }
     }
     for (di, d) in dets.iter().enumerate() {
         if !used[di] {
@@ -379,8 +380,7 @@ fn track_step(tracks: &mut Vec<Track>, next_id: &mut usize, fi: usize, dets: &[D
                 first: *d, last: *d, centers: vec![(d.cx(), d.cy())], heights: vec![d.h()],
                 frame_idxs: vec![fi], boxes: vec![*d],
                 color_sigs: vec![sig_at(di).unwrap_or_default()],
-                split_from: None, split_by: None,
-                tpl: img.filter(|_| custody::is_carried(d.cls)).map(|im| custody::patch(im, d)) });
+                split_from: None, split_by: None, tpl: None });
             *next_id += 1;
         }
     }
