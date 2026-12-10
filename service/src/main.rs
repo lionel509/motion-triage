@@ -2146,6 +2146,25 @@ mod tests {
         assert_eq!(out.len(), 1, "weak color is Unknown → must not split");
     }
 
+    // Close pair (#6): older track A has no box this frame, and B's box lies inside A's distance-fallback radius.
+    // B overlaps it, so B keeps it; one pass let A's fallback take it first and the two swapped IDs.
+    #[test]
+    fn overlap_beats_an_earlier_tracks_distance_fallback() {
+        let frames = vec![vec![det(150.0, 200.0, 200.0, PERSON_CLASS), det(300.0, 200.0, 200.0, PERSON_CLASS)],
+                          vec![det(305.0, 200.0, 200.0, PERSON_CLASS)]];
+        let t = track(&frames, &[], &identity::IdentityConfig::default(), false);
+        assert_eq!((t[0].centers.len(), t[1].centers.len()), (1, 2), "B keeps the box it overlaps");
+    }
+
+    // The seam tolerance is 1% of the tile (11.5 px of a 1152-wide tile), not a fixed 2 px.
+    #[test]
+    fn tile_seam_tolerance_scales_with_the_tile() {
+        let b = |x2| Det { x1: 900.0, y1: 100.0, x2, y2: 300.0, score: 0.9, cls: 0 };
+        let (inner, tile) = ((1152.0, 0.0), (1152.0, 648.0));
+        assert!(on_seam(&b(1143.0), inner, tile), "9 px short of the seam is still a cut box");
+        assert!(!on_seam(&b(1100.0), inner, tile), "52 px short is a whole box");
+    }
+
     // TILES=1 merges overlapping tile + full-frame boxes: the same thing twice collapses, other classes stay.
     #[test]
     fn nms_merges_same_class_duplicates_only() {
