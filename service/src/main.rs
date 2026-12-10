@@ -375,7 +375,8 @@ fn track_step(tracks: &mut Vec<Track>, next_id: &mut usize, fi: usize, dets: &[D
         }
         let seen = best.1 != usize::MAX;
         let Some(d) = (if seen { used[best.1] = true; Some(dets[best.1]) }
-            else { t.tpl.as_ref().zip(img).and_then(|(p, im)| custody::follow(im, p, &t.last)) }) else { continue };
+            else if pass == 1 { t.tpl.as_ref().zip(img).and_then(|(p, im)| custody::follow(im, p, &t.last)) } // last resort
+            else { None }) else { continue };
         let at_rest = custody::rest(&t.last, &d);
         t.last = d; t.last_frame = fi;
         t.centers.push((d.cx(), d.cy())); t.heights.push(d.h());
