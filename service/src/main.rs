@@ -254,8 +254,9 @@ fn nms(mut dets: Vec<Det>) -> Vec<Det> {
 }
 
 /// A tile box with an edge on the seam (the tile's inner edge at `inner`) was cut in two by it.
-fn on_seam(d: &Det, inner: (f32, f32), _tile: (f32, f32)) -> bool {
-    (d.x2 - inner.0).abs() <= 2.0 || (d.x1 - inner.0).abs() <= 2.0 || (d.y2 - inner.1).abs() <= 2.0 || (d.y1 - inner.1).abs() <= 2.0
+fn on_seam(d: &Det, inner: (f32, f32), tile: (f32, f32)) -> bool {
+    let (ex, ey) = (tile.0 * 0.01, tile.1 * 0.01); // 1% of the tile
+    (d.x2 - inner.0).abs() <= ex || (d.x1 - inner.0).abs() <= ex || (d.y2 - inner.1).abs() <= ey || (d.y1 - inner.1).abs() <= ey
 }
 
 /// `detect`, plus (TILES=1) the four overlapping quadrants (3/5 of the frame each) at 1.7x the scale, merged
@@ -317,8 +318,12 @@ fn track_step(tracks: &mut Vec<Track>, next_id: &mut usize, fi: usize, dets: &[D
               sigs: &[identity::ColorSig], cfg: &identity::IdentityConfig, gating: bool) {
     let sig_at = |di: usize| -> Option<identity::ColorSig> { sigs.get(di).copied() };
     let mut used = vec![false; dets.len()];
-    for t in tracks.iter_mut() {
-        if fi - t.last_frame > MAX_GAP { continue; }
+    // Two passes: every track claims the box it overlaps first, and only the ones left over fall back to distance.
+    // One pass let an earlier track's fallback take the box a later track overlaps, so close people swapped IDs (#6).
+    let n = tracks.len();
+    for (pass, ti) in (0..2).flat_map(|p| (0..n).map(move |i| (p, i))) {
+        let t = &mut tracks[ti];
+        if fi - t.last_frame > MAX_GAP || t.last_frame == fi { continue; }
         // Running clothing signature of this track (mean of seen frames).
         // Only meaningful when gating + we have sigs; cheap over a few frames.
         let tmean = if gating && !t.color_sigs.is_empty() {
@@ -346,7 +351,7 @@ fn track_step(tracks: &mut Vec<Track>, next_id: &mut usize, fi: usize, dets: &[D
         // survives a frame-to-frame jump bigger than a box. The veto is
         // STRICT here (overlap=0): this fallback is exactly the path that
         // stitches person-A-exits to person-B-enters.
-        if best.1 == usize::MAX {
+        if best.1 == usize::MAX && pass == 1 {
             let bh = (t.last.y2 - t.last.y1).max(1.0);
             let (lcx, lcy) = (t.last.cx(), t.last.cy());
             // Appearance-FREE motion veto (works at night/IR where color is
