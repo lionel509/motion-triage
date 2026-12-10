@@ -2,6 +2,7 @@
 //! each gets an owner, and a custody change is the one moment worth a paid model.
 use std::cmp::Reverse;
 
+use image::{imageops, GrayImage, RgbImage};
 use serde::Serialize;
 
 use crate::{Det, Track, MAX_GAP, PERSON_CLASS};
@@ -12,6 +13,46 @@ pub const CONF: f32 = 0.10; // bags are small and dark; the person floor of 0.30
 const MIN_SEEN: usize = 4; // shorter object tracks are detector flicker
 const MOVE: f32 = 0.3; // object heights per frame that count as moving
 const HOLD: usize = 2; // seen frames a change must last before it fires
+const SHIFT: f32 = 0.15; // box sizes an object at rest may jitter per frame: under MOVE, so following never reads as moving
+const NCC: f32 = 0.7; // correlation with the template that still counts as the same object
+const FLAT: f32 = 8.0; // gray std below this is a blank patch, which matches anything
+
+/// TRACK_OBJECTS=1: follow a carried object by its pixels through the frames the detector misses (#17).
+pub fn on() -> bool { std::env::var("TRACK_OBJECTS").as_deref() == Ok("1") }
+
+fn gray(img: &RgbImage, b: [f32; 4]) -> (GrayImage, u32, u32) {
+    let (x, y) = (b[0].max(0.0) as u32, b[1].max(0.0) as u32);
+    let (w, h) = ((b[2].max(0.0) as u32).min(img.width()).saturating_sub(x), (b[3].max(0.0) as u32).min(img.height()).saturating_sub(y));
+    (imageops::grayscale(&imageops::crop_imm(img, x, y, w, h).to_image()), x, y)
+}
+
+/// The template a missed object is followed by: its box, in gray.
+pub fn patch(img: &RgbImage, b: &Det) -> GrayImage { gray(img, [b.x1, b.y1, b.x2, b.y2]).0 }
+
+/// `tpl` (cut from box `b`) matched against the window around `b`: the object's box there if the best
+/// normalized cross-correlation is at least NCC. Sampled on a ~16x16 grid, so a big bag stays cheap.
+pub fn follow(img: &RgbImage, tpl: &GrayImage, b: &Det) -> Option<Det> {
+    let (tw, th) = tpl.dimensions();
+    let (mx, my) = (SHIFT * tw as f32, SHIFT * th as f32);
+    let (win, ox, oy) = gray(img, [b.x1 - mx, b.y1 - my, b.x2 + mx, b.y2 + my]);
+    let k = (tw.min(th) / 16).max(1) as usize;
+    let pts: Vec<(u32, u32)> = (0..th).step_by(k).flat_map(|y| (0..tw).step_by(k).map(move |x| (x, y))).collect();
+    let n = pts.len() as f32;
+    let t: Vec<f32> = pts.iter().map(|&(x, y)| tpl.get_pixel(x, y)[0] as f32).collect();
+    let tm = t.iter().sum::<f32>() / n;
+    let tv: f32 = t.iter().map(|v| (v - tm).powi(2)).sum();
+    if pts.is_empty() || win.width() < tw || win.height() < th || (tv / n).sqrt() < FLAT { return None; }
+    let ncc = |dx: u32, dy: u32| {
+        let w: Vec<f32> = pts.iter().map(|&(x, y)| win.get_pixel(dx + x, dy + y)[0] as f32).collect();
+        let wm = w.iter().sum::<f32>() / n;
+        let (cov, wv) = t.iter().zip(&w).fold((0.0, 0.0), |(c, v), (a, b)| (c + (a - tm) * (b - wm), v + (b - wm).powi(2)));
+        cov / (tv * wv).sqrt().max(1e-6)
+    };
+    let (score, dx, dy) = (0..=win.height() - th).flat_map(|dy| (0..=win.width() - tw).map(move |dx| (dx, dy)))
+        .map(|(dx, dy)| (ncc(dx, dy), dx, dy)).max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let (x1, y1) = ((ox + dx) as f32, (oy + dy) as f32);
+    (score >= NCC).then(|| Det { x1, y1, x2: x1 + tw as f32, y2: y1 + th as f32, ..*b })
+}
 
 pub fn is_carried(cls: usize) -> bool { CARRIED.iter().any(|&(c, _)| c == cls) }
 
@@ -97,7 +138,7 @@ mod tests {
             first: boxes[0], last: boxes[n - 1],
             centers: boxes.iter().map(|d| (d.cx(), d.cy())).collect(), heights: vec![h; n],
             frame_idxs: frames.collect(), boxes, color_sigs: vec![identity::ColorSig::default(); n],
-            split_from: None, split_by: None }
+            split_from: None, split_by: None, tpl: None }
     }
 
     // Followed by patch, not detector (#17): a textured bag on a textured floor, seen by the detector in
@@ -138,16 +179,16 @@ mod tests {
         assert_eq!((tracks.len(), tracks[0].last_frame), (1, 9));
     }
 
-    // The owner stands at the bag for frames 0-9, a thief walks up at 12 and the bag is gone from 15; the
+    // The owner stands at the bag for frames 0-9, a thief walks up at 20 and the bag is gone from 25; the
     // detector only ever saw it in frames 0-3, so without the patch it ends at 3 with nobody around.
     #[test]
     fn followed_object_that_vanishes_next_to_a_non_owner_is_a_custody_change() {
         let person = |cx: f32| Det { x1: cx - 30.0, y1: 45.0, x2: cx + 30.0, y2: 195.0, score: 0.9, cls: PERSON_CLASS };
-        let extra: Vec<(usize, Vec<Det>)> = (0..30).map(|f| (f, if f < 10 { vec![person(150.0)] } else if f >= 12 { vec![person(190.0)] } else { vec![] })).collect();
-        let (tracks, ev) = run(30, |f| f < 4, |f| f < 15, &extra);
+        let extra: Vec<(usize, Vec<Det>)> = (0..40).map(|f| (f, if f < 10 { vec![person(150.0)] } else if f >= 20 { vec![person(190.0)] } else { vec![] })).collect();
+        let (tracks, ev) = run(40, |f| f < 4, |f| f < 25, &extra);
         let id = |first| tracks.iter().find(|t| t.cls == PERSON_CLASS && t.first_frame == first).unwrap().id;
         assert_eq!(ev.len(), 1, "{ev:?}");
-        assert_eq!((ev[0].owner, ev[0].taker), (id(0), id(12)));
+        assert_eq!((ev[0].owner, ev[0].taker), (id(0), id(20)));
     }
 
     // Owner A has the bag frames 0-9, thief B joins at 8 and carries it off from
