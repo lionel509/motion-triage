@@ -176,6 +176,14 @@ replays a clip against it in real time and scores the predictions.
 quadrants (3/5 of the frame each) at 1.7x the scale and merges them by NMS. It costs ~5x the model time: too slow
 for real-time pacing on a laptop, fine on a GPU.
 
+**Carried objects through missed detections (`TRACK_OBJECTS=1`, off by default).** The detector
+finds a bag in a fraction of the frames it is in. With the flag on, a bag, suitcase or laptop track
+that the detector misses is followed by its pixels: the gray patch from its last detection is
+matched (normalized cross-correlation >= 0.7) in a window around its last box, one frame at a time,
+and the track keeps its ID and gets the matched box. It is dropped when the patch is gone for more than
+`MAX_GAP` frames, so a bag lifted off its spot ends the track there. Custody (`custody`) reads these
+boxes like detections.
+
 ## The two-shot fast-exit pattern
 
 The caller avoids fetching and decoding a full clip for the ~40–60% of events

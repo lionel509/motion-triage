@@ -108,7 +108,9 @@ struct Track { id: usize, cls: usize, last_frame: usize, first_frame: usize, fir
     // audit: the original track id + which signal (color/body/face) decided the
     // two halves were different people. Both None on ordinary tracks.
     split_from: Option<usize>,
-    split_by: Option<String> }
+    split_by: Option<String>,
+    // A carried object's last seen patch, so custody::follow can find it where the detector misses it (#17).
+    tpl: Option<image::GrayImage> }
 
 // ---- Operator-drawn zones / lines (door + restricted-area analytics) --------
 // Coordinates arrive NORMALIZED to fractions of the frame ([0,1]) in the POST
@@ -304,18 +306,19 @@ fn motion_incompatible(vel: Option<(f32, f32)>, step: (f32, f32), bh: f32) -> bo
 /// Empty inner vecs (or `gating=false`) disable the appearance veto, restoring
 /// the exact geometry-only behavior.
 fn track(frames: &[Vec<Det>], sigs: &[Vec<identity::ColorSig>],
-         cfg: &identity::IdentityConfig, gating: bool) -> Vec<Track> {
+         cfg: &identity::IdentityConfig, gating: bool, imgs: &[image::RgbImage]) -> Vec<Track> {
     let (mut tracks, mut next_id) = (Vec::new(), 0usize);
     for (fi, dets) in frames.iter().enumerate() {
-        track_step(&mut tracks, &mut next_id, fi, dets, sigs.get(fi).map(Vec::as_slice).unwrap_or_default(), cfg, gating);
+        track_step(&mut tracks, &mut next_id, fi, dets, sigs.get(fi).map(Vec::as_slice).unwrap_or_default(), cfg, gating, imgs.get(fi));
     }
     tracks
 }
 
 /// One frame of tracking (`sigs` parallel to `dets`, or empty). `track()` loops
-/// this over a clip; /live calls it once per arriving frame.
+/// this over a clip; /live calls it once per arriving frame. `img` (TRACK_OBJECTS) lets a carried object
+/// the detector missed be followed by its pixels.
 fn track_step(tracks: &mut Vec<Track>, next_id: &mut usize, fi: usize, dets: &[Det],
-              sigs: &[identity::ColorSig], cfg: &identity::IdentityConfig, gating: bool) {
+              sigs: &[identity::ColorSig], cfg: &identity::IdentityConfig, gating: bool, img: Option<&image::RgbImage>) {
     let sig_at = |di: usize| -> Option<identity::ColorSig> { sigs.get(di).copied() };
     let mut used = vec![false; dets.len()];
     // Two passes: every track claims the box it overlaps first, and only the ones left over fall back to distance.
@@ -370,15 +373,15 @@ fn track_step(tracks: &mut Vec<Track>, next_id: &mut usize, fi: usize, dets: &[D
                 if dist < bd && !vetoed(di, 0.0) { bd = dist; best.1 = di; }
             }
         }
-        if best.1 != usize::MAX {
-            let d = dets[best.1];
-            used[best.1] = true;
-            t.last = d; t.last_frame = fi;
-            t.centers.push((d.cx(), d.cy())); t.heights.push(d.h());
-            t.frame_idxs.push(fi);
-            t.boxes.push(d);
-            t.color_sigs.push(sig_at(best.1).unwrap_or_default());
-        }
+        let seen = best.1 != usize::MAX;
+        let Some(d) = (if seen { used[best.1] = true; Some(dets[best.1]) }
+            else { t.tpl.as_ref().zip(img).and_then(|(p, im)| custody::follow(im, p, &t.last)) }) else { continue };
+        t.last = d; t.last_frame = fi;
+        t.centers.push((d.cx(), d.cy())); t.heights.push(d.h());
+        t.frame_idxs.push(fi);
+        t.boxes.push(d);
+        t.color_sigs.push(sig_at(best.1).unwrap_or_default());
+        if seen && custody::is_carried(t.cls) { t.tpl = img.map(|im| custody::patch(im, &d)); }
     }
     for (di, d) in dets.iter().enumerate() {
         if !used[di] {
@@ -386,7 +389,8 @@ fn track_step(tracks: &mut Vec<Track>, next_id: &mut usize, fi: usize, dets: &[D
                 first: *d, last: *d, centers: vec![(d.cx(), d.cy())], heights: vec![d.h()],
                 frame_idxs: vec![fi], boxes: vec![*d],
                 color_sigs: vec![sig_at(di).unwrap_or_default()],
-                split_from: None, split_by: None });
+                split_from: None, split_by: None,
+                tpl: img.filter(|_| custody::is_carried(d.cls)).map(|im| custody::patch(im, d)) });
             *next_id += 1;
         }
     }
@@ -1015,7 +1019,7 @@ fn split_track(t: &Track, k: usize, id_a: usize, id_b: usize, by: &str) -> (Trac
             heights: t.heights[lo..=hi].to_vec(),
             frame_idxs, boxes,
             color_sigs: t.color_sigs[lo..=hi].to_vec(),
-            split_from: Some(t.id), split_by: Some(by.to_string()),
+            split_from: Some(t.id), split_by: Some(by.to_string()), tpl: None,
         }
     };
     (mk(0, k, id_a), mk(k, n - 1, id_b))
@@ -1208,7 +1212,7 @@ fn run_triage(session: &Session, frames: &[image::RgbImage], meta: &ZonesMeta,
         }
         None => Vec::new(),
     };
-    let tracks = track(&per_frame, &per_sig, id_cfg, id_on);
+    let tracks = track(&per_frame, &per_sig, id_cfg, id_on, if custody::on() { frames } else { &[] });
     // v3 reversal-split audit: a track classified as pacing/u_turn/direction_change
     // is the prime "two people merged into one reversing path" suspect. Split it
     // and, if the two halves are a DIFFERENT person by clothing/body/face, emit
@@ -1518,7 +1522,7 @@ fn live_step(cam: &mut LiveCam, session: &Session, pm: Option<&path::PathModel>,
     let sigs: Vec<_> = if gating { dets.iter().map(|d| identity::color_sig(img, d)).collect() } else { Vec::new() };
     let fi = cam.base + cam.times.len();
     cam.times.push(t);
-    track_step(&mut cam.tracks, &mut cam.next_id, fi, &dets, &sigs, cfg, gating);
+    track_step(&mut cam.tracks, &mut cam.next_id, fi, &dets, &sigs, cfg, gating, Some(img).filter(|_| custody::on()));
     // Retire what the path needs no more: old frames, lost tracks, old history.
     let k = cam.times.partition_point(|&x| t - x > LIVE_WINDOW_S);
     cam.times.drain(..k);
@@ -1757,7 +1761,7 @@ mod tests {
             first, last, heights: vec![ph; n],
             frame_idxs: (0..n).map(|k| first_frame + k).collect(),
             boxes, color_sigs: vec![identity::ColorSig::default(); n],
-            split_from: None, split_by: None, centers }
+            split_from: None, split_by: None, tpl: None, centers }
     }
 
     // A person who walks across and out the right side with NO car present is a
@@ -1833,7 +1837,7 @@ mod tests {
             first, last, heights,
             frame_idxs: (0..n).map(|k| first_frame + k).collect(),
             boxes, color_sigs: vec![identity::ColorSig::default(); n],
-            split_from: None, split_by: None, centers }
+            split_from: None, split_by: None, tpl: None, centers }
     }
 
     fn reason_of(t: &Track, total: usize) -> String {
@@ -2090,10 +2094,10 @@ mod tests {
         }
         let cfg = identity::IdentityConfig::default();
         // Geometry only (gating off): the merge happens → ONE reversing track.
-        let merged = track(&per_frame, &per_sig, &cfg, false);
+        let merged = track(&per_frame, &per_sig, &cfg, false, &[]);
         assert_eq!(merged.len(), 1, "without the veto the two should merge");
         // With the clothing veto: two distinct people → TWO tracks.
-        let split = track(&per_frame, &per_sig, &cfg, true);
+        let split = track(&per_frame, &per_sig, &cfg, true, &[]);
         assert_eq!(split.len(), 2, "different outfits must not be stitched together");
     }
 
@@ -2157,7 +2161,7 @@ mod tests {
     fn overlap_beats_an_earlier_tracks_distance_fallback() {
         let frames = vec![vec![det(150.0, 200.0, 200.0, PERSON_CLASS), det(300.0, 200.0, 200.0, PERSON_CLASS)],
                           vec![det(305.0, 200.0, 200.0, PERSON_CLASS)]];
-        let t = track(&frames, &[], &identity::IdentityConfig::default(), false);
+        let t = track(&frames, &[], &identity::IdentityConfig::default(), false, &[]);
         assert_eq!((t[0].centers.len(), t[1].centers.len()), (1, 2), "B keeps the box it overlaps");
     }
 
