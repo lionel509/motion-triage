@@ -179,6 +179,17 @@ mod tests {
         assert_eq!((tracks.len(), tracks[0].last_frame), (1, 9));
     }
 
+    // A box that moved between sightings is a carried bag, not one at rest: its patch is the floor it left
+    // behind, which would match for ever. Only a bag seen to stay put is followed.
+    #[test]
+    fn moving_object_is_not_followed() {
+        let moving = |f: usize| Det { x1: 150.0 - 20.0 * f as f32, x2: 190.0 - 20.0 * f as f32, ..bag_det() };
+        let imgs: Vec<_> = (0..30).map(|_| scene(true)).collect();
+        let dets: Vec<Vec<Det>> = (0..30).map(|f| if f < 4 { vec![moving(f)] } else { vec![] }).collect();
+        let tracks = crate::track(&dets, &[], &identity::IdentityConfig::default(), false, &imgs);
+        assert_eq!((tracks.len(), tracks[0].last_frame), (1, 3));
+    }
+
     // The owner stands at the bag for frames 0-9, a thief walks up at 20 and the bag is gone from 25; the
     // detector only ever saw it in frames 0-3, so without the patch it ends at 3 with nobody around.
     #[test]
