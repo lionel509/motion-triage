@@ -35,12 +35,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
 
 from fetch_meva import BUCKET
-from meva_labels import raw_activities
+from meva_labels import _load, iou, parse_geom, raw_activities
 
 THEFT = "person_steals_object"
 # Allowed in an ordinary cut. Anything else overlapping the window (pick-ups, put-downs, carrying,
@@ -56,6 +57,7 @@ FPS, CUT, LEAD, CLIP = 30, 30 * 30, 12 * 30, 300 * 30
 CUTS_FILE = Path(__file__).resolve().parent.parent / "fixtures/theft_cuts.json"
 UCF_FIXTURE = CUTS_FILE.with_name("ucf_crime_test.json")
 UCF_ZIP = "https://www.crcv.ucf.edu/data1/chenchen/UCF_Crimes.zip"
+BAG_IOU = 0.3  # a detection counts as the stolen bag when it overlaps MEVA's box this much
 
 
 def events(acts) -> list[tuple[int, int]]:
@@ -187,13 +189,18 @@ def ucf(root) -> tuple[list[dict], dict]:
     return cuts, clips
 
 
+def extract(clip: Path, cut, q=4) -> list[bytes]:
+    """The cut's 30 s as 5 fps JPEGs; ffmpeg q4 ~ PIL q75."""
+    with tempfile.TemporaryDirectory() as d:
+        subprocess.run(["ffmpeg", "-v", "fatal", "-ss", str(cut["start_frame"] / FPS), "-t", "30", "-i", str(clip),
+                        "-vf", "fps=5", "-q:v", str(q), f"{d}/%03d.jpg"], check=True)
+        return [f.read_bytes() for f in sorted(Path(d).glob("*.jpg"))]
+
+
 def triage(url, clip: Path, cut) -> dict:
     import requests
-    for q in (4, 8, 12, 20):  # ffmpeg q4 ~ PIL q75; step down only if 150 frames pass /triage's 64 MB limit (#8)
-        with tempfile.TemporaryDirectory() as d:
-            subprocess.run(["ffmpeg", "-v", "fatal", "-ss", str(cut["start_frame"] / FPS), "-t", "30", "-i", str(clip),
-                            "-vf", "fps=5", "-q:v", str(q), f"{d}/%03d.jpg"], check=True)
-            jpgs = [f.read_bytes() for f in sorted(Path(d).glob("*.jpg"))]
+    for q in (4, 8, 12, 20):  # step down only if 150 frames pass /triage's 64 MB limit (#8)
+        jpgs = extract(clip, cut, q)
         if sum(map(len, jpgs)) < 60e6:
             break
     if q > 4:
@@ -222,12 +229,70 @@ def report(got) -> str:
     return "\n".join(f"{n:30}" + "".join(f"{c:>19}" for c in cells) for n, cells in rows)
 
 
-def score(url, cuts, clips) -> int:
-    got = []
+def live(url, clip: Path, cut) -> tuple[list[dict], list[float]]:
+    """The cut, one frame at a time, to /live: the responses and each request's wall time in ms."""
+    import requests
+    out, ms, cam = [], [], f"{cut['id']}-{time.time()}"  # one camera per cut: the tracker keeps its IDs
+    for k, jpg in enumerate(extract(clip, cut)):
+        t0 = time.perf_counter()
+        out.append(requests.post(f"{url}/live", files={"frame": ("f.jpg", jpg, "image/jpeg")},
+                                 data={"camera": cam, "t": k / 5}).json())
+        ms.append((time.perf_counter() - t0) * 1000)
+    return out, ms
+
+
+def meva(stem, root) -> tuple[list, dict, dict]:
+    """A clip's MEVA activities, actor types and per-frame actor boxes (source pixels)."""
+    f = lambda kind: next(Path(root).rglob(f"{stem}.{kind}.yml"))  # noqa: E731
+    types = {t["types"]["id1"]: next(iter(t["types"]["cset3"])) for t in _load(f("types"))}
+    return raw_activities(f("activities")), types, parse_geom(f("geom"))
+
+
+def stolen_bag(cut, root) -> dict[int, tuple]:
+    """Source frame -> MEVA box of the bag stolen in this theft cut's event ({} if the object is not a bag)."""
+    acts, types, geo = meva(cut["video"], root)
+    return next((geo[a] for n, a, f0, f1 in acts if n == THEFT and [f0, f1] == cut["event"] and types.get(a) == "bag"), {})
+
+
+def size(clip: Path) -> tuple[int, int]:
+    q = ["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=width,height", "-of", "csv=p=0", str(clip)]
+    return tuple(map(int, subprocess.check_output(q, text=True).strip().split(",")))
+
+
+def custody_on_bag(cut, bag, r) -> bool:
+    """A custody event whose object box overlaps the stolen bag's MEVA box (annotation nearest in time, within 1 s)."""
+    for e in r.get("custody", []):
+        f = cut["start_frame"] + e["t"] * FPS
+        g = min(bag, key=lambda g: abs(g - f), default=None)
+        if g is not None and abs(g - f) <= FPS and iou(e["box"], bag[g]) >= BAG_IOU:
+            return True
+    return False
+
+
+def bag_seen(cut, bag, resp, size) -> tuple[int, int]:
+    """(annotated frames of the stolen bag the detector saw, annotated frames) among a cut's /live responses."""
+    w, h = size
+    frames = [(bag[f], r) for k, r in enumerate(resp) if (f := cut["start_frame"] + 6 * k) in bag]
+    return sum(any(iou(b, [v * m for v, m in zip(o["box"], (w, h, w, h))]) >= BAG_IOU for o in r["objects"])
+               for b, r in frames), len(frames)
+
+
+def score(url, cuts, clips, kpf_root=None) -> int:
+    """Triage every cut and print the table; with MEVA's annotations, also how much of each stolen bag the detector saw."""
+    got, bags = [], []  # bags: per MEVA theft cut with a stolen bag, (frames seen, annotated frames, custody on it)
     for c in cuts:
-        got.append((c, flags(triage(url, clips[c["video"]], c), c)))
-        print(f"{c['id']:34} route/NN/custody/removed {''.join('1' if x else '0' for x in got[-1][1])}", flush=True)
+        r = triage(url, clips[c["video"]], c)
+        got.append((c, flags(r, c)))
+        print(f"{c['id']:34} route/NN/custody/removed {''.join('1' if x else '0' for x in got[-1][1])}", end="")
+        if kpf_root and c["kind"] == "theft" and "cls" not in c and (bag := stolen_bag(c, kpf_root)):
+            seen = bag_seen(c, bag, live(url, clips[c["video"]], c)[0], size(clips[c["video"]]))
+            bags.append((*seen, custody_on_bag(c, bag, r)))
+            print(f"   stolen bag seen in {seen[0]}/{seen[1]} annotated frames, custody on it {int(bags[-1][2])}", end="")
+        print(flush=True)
     print(report(got))
+    if bags:
+        print(f"stolen bag (IoU >= {BAG_IOU} with MEVA's box): detected in {sum(b[0] for b in bags)}/{sum(b[1] for b in bags)} "
+              f"annotated frames, custody on it in {sum(b[2] for b in bags)}/{len(bags)} cuts")
     return 0
 
 
@@ -259,7 +324,7 @@ def main() -> int:
     cuts = [c for c in cuts if clips[c["video"]]]
     th = [c for c in cuts if c["kind"] == "theft"]
     print(f"{THEFT} events: {n_ann} in the MEVA annotations ({len(ann)} clips), {len(th)} fetched")
-    return score(a.url, cuts, clips)
+    return score(a.url, cuts, clips, a.kpf_root)
 
 
 if __name__ == "__main__":

@@ -188,7 +188,7 @@ fn preprocess(img: &image::RgbImage) -> (Array4<f32>, f32, f32, f32) {
     (t, scale, pad_x, pad_y)
 }
 
-fn detect(session: &Session, img: &image::RgbImage) -> Result<Vec<Det>> {
+fn detect_one(session: &Session, img: &image::RgbImage) -> Result<Vec<Det>> {
     let (input, scale, px, py) = preprocess(img);
     let outputs = session.run(ort::inputs!["images" => input.view()]?)?;
     let out = outputs["output0"].try_extract_tensor::<f32>()?;
@@ -236,16 +236,38 @@ fn detect(session: &Session, img: &image::RgbImage) -> Result<Vec<Det>> {
             x2: ((cx + w / 2.0) - px) / scale, y2: ((cy + h / 2.0) - py) / scale, score, cls,
         });
     }
+    let mut keep = nms(dets);
+    keep.retain(|d| !implausible_person(d));
+    Ok(keep)
+}
+
+/// Class-aware NMS: a person standing in front of a car must not suppress the
+/// car (or vice-versa) — only same-class boxes compete.
+fn nms(mut dets: Vec<Det>) -> Vec<Det> {
     dets.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
     let mut keep: Vec<Det> = Vec::new();
-    // Class-aware NMS: a person standing in front of a car must not suppress the
-    // car (or vice-versa) — only same-class boxes compete.
     'o: for d in dets {
         for k in &keep { if k.cls == d.cls && iou(&d, k) > IOU_NMS { continue 'o; } }
         keep.push(d);
     }
-    keep.retain(|d| !implausible_person(d));
-    Ok(keep)
+    keep
+}
+
+/// `detect`, plus (TILES=1) the four overlapping quadrants (3/5 of the frame each) at 1.7x the scale, merged
+/// by NMS: small people and bags the 640 letterbox shrinks away. ~5x the model time. A box a tile edge cut in two is dropped.
+fn detect(session: &Session, img: &image::RgbImage) -> Result<Vec<Det>> {
+    let mut dets = detect_one(session, img)?;
+    if std::env::var("TILES").as_deref() != Ok("1") { return Ok(dets); }
+    let (w, h) = (img.width(), img.height());
+    let (tw, th) = (w * 3 / 5, h * 3 / 5);
+    for (x, y) in [(0, 0), (w - tw, 0), (0, h - th), (w - tw, h - th)] {
+        let tile = image::imageops::crop_imm(img, x, y, tw, th).to_image();
+        let (inner_x, inner_y) = ((if x == 0 { tw } else { 0 }) as f32, (if y == 0 { th } else { 0 }) as f32);
+        dets.extend(detect_one(session, &tile)?.into_iter()
+            .filter(|d| (d.x2 - inner_x).abs() > 2.0 && (d.x1 - inner_x).abs() > 2.0 && (d.y2 - inner_y).abs() > 2.0 && (d.y1 - inner_y).abs() > 2.0)
+            .map(|d| Det { x1: d.x1 + x as f32, x2: d.x2 + x as f32, y1: d.y1 + y as f32, y2: d.y2 + y as f32, ..d }));
+    }
+    Ok(nms(dets))
 }
 
 /// Recent heading of a track from its last few centers (average step). None
@@ -1498,14 +1520,15 @@ fn live_step(cam: &mut LiveCam, session: &Session, pm: Option<&path::PathModel>,
         tr.boxes.drain(..n); tr.color_sigs.drain(..n);
     }
     let (w, h) = (img.width() as f32, img.height() as f32);
+    let norm = |b: &Det| [b.x1 / w, b.y1 / h, b.x2 / w, b.y2 / h].map(|v| ((v as f64) * 1e4).round() / 1e4);
     let tracks: Vec<_> = cam.tracks.iter().filter(|tr| tr.cls == PERSON_CLASS && tr.last_frame == fi).map(|tr| {
         let path = pm.and_then(|m| m.predict(&foot_points(tr, w, h, |f| cam.times[f - cam.base])));
-        let b = &tr.last;
-        let box_ = [b.x1 / w, b.y1 / h, b.x2 / w, b.y2 / h].map(|v| ((v as f64) * 1e4).round() / 1e4);
-        serde_json::json!({"id": tr.id, "box": box_, "path": path})
+        serde_json::json!({"id": tr.id, "box": norm(&tr.last), "path": path})
     }).collect();
     let boxes: Vec<_> = cam.tracks.iter().filter(|tr| (tr.cls == PERSON_CLASS || is_vehicle(tr.cls)) && tr.last_frame == fi).map(|tr| (tr.id, tr.last)).collect();
-    Ok(serde_json::json!({"t": t, "tracks": tracks, "removed": cam.bg.step(img, &boxes, t)}))
+    // Carried objects seen in this frame (bags, laptops), untracked: what the detector sees.
+    let objects: Vec<_> = dets.iter().filter(|d| custody::is_carried(d.cls)).map(|d| serde_json::json!({"cls": d.cls, "box": norm(d)})).collect();
+    Ok(serde_json::json!({"t": t, "tracks": tracks, "objects": objects, "removed": cam.bg.step(img, &boxes, t)}))
 }
 
 async fn live_endpoint(State(st): State<AppState>, mut mp: Multipart) -> Json<serde_json::Value> {
@@ -2116,5 +2139,13 @@ mod tests {
         let cfg = identity::IdentityConfig::default();
         let out = split_reversal_tracks(vec![t], &[], &[], None, None, &cfg, W, H, 16);
         assert_eq!(out.len(), 1, "weak color is Unknown → must not split");
+    }
+
+    // TILES=1 merges overlapping tile + full-frame boxes: the same thing twice collapses, other classes stay.
+    #[test]
+    fn nms_merges_same_class_duplicates_only() {
+        let d = |cls, score| Det { x1: 0.0, y1: 0.0, x2: 10.0, y2: 20.0, score, cls };
+        let kept = nms(vec![d(0, 0.5), d(0, 0.9), d(2, 0.4)]);
+        assert_eq!(kept.iter().map(|k| (k.cls, k.score)).collect::<Vec<_>>(), [(0, 0.9), (2, 0.4)]);
     }
 }

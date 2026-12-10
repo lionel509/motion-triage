@@ -24,6 +24,8 @@ pub struct Custody {
     pub owner: usize,
     pub taker: usize,
     pub t: f64,
+    #[serde(rename = "box")]
+    box_: [f32; 4], // the object at t: x1, y1, x2, y2 in pixels
 }
 
 fn at(t: &Track, f: usize) -> Option<&Det> { t.frame_idxs.binary_search(&f).ok().map(|k| &t.boxes[k]) }
@@ -67,7 +69,8 @@ pub fn detect(tracks: &[Track], n_frames: usize, time: impl Fn(usize) -> f64) ->
         let gone = || (o.last_frame + MAX_GAP + 1 < n_frames && (n - HOLD..n).all(|k| taker(k).is_some())).then(|| (n - 1, taker(n - 1)));
         if let Some((k, Some(p))) = moving.or_else(gone) {
             out.push(Custody { kind: "custody_change", object: o.id, cls: CARRIED.iter().find(|c| c.0 == o.cls).unwrap().1,
-                owner: owner.id, taker: p.id, t: time(o.frame_idxs[k]) });
+                owner: owner.id, taker: p.id, t: time(o.frame_idxs[k]),
+                box_: { let b = &o.boxes[k]; [b.x1, b.y1, b.x2, b.y2] } });
         }
     }
     out
@@ -114,6 +117,12 @@ mod tests {
         let e = &ev[0];
         assert_eq!((e.object, e.cls, e.owner, e.taker), (5, "backpack", 1, 2));
         assert!((e.t - 3.0).abs() < 1e-9, "t {}", e.t);
+    }
+
+    #[test]
+    fn event_carries_the_objects_box_at_that_moment() {
+        // the bag starts moving at frame 15 (center x 560, 40x40)
+        assert_eq!(detect(&theft(29), 40, T)[0].box_, [540.0, 580.0, 580.0, 620.0]);
     }
 
     #[test]

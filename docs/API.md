@@ -101,7 +101,8 @@ know the camera's native resolution.
   the subject. Additive and backward-compatible.
 - `custody` — top-level list of carried-object hand-overs, absent when none:
   `{ "type": "custody_change", "object": <track id>, "cls": "backpack", "owner":
-  <person track id>, "taker": <person track id>, "t": <seconds> }`. Backpack,
+  <person track id>, "taker": <person track id>, "t": <seconds>, "box": [x1, y1, x2, y2] }`
+  (`box` = the object at `t`, pixels). Backpack,
   handbag, suitcase and laptop are tracked like people (COCO classes 24, 26, 28,
   63; **COCO has no "box" class**, so boxes are not seen). The owner is the person
   next to the object for most of its first half; the event fires when the object
@@ -160,7 +161,8 @@ frame of a camera.
 `removed` is the same list as in `/triage` (capture times in `t`), for this frame only.
 
 `tracks` lists the people seen in this frame (`box` = `[x1, y1, x2, y2]`, frame
-fractions). `path` is `null` until the track is 0.8 s old, or when `PATH_MODEL`
+fractions). `objects` lists the bags and laptops detected in this frame, untracked
+(`{ "cls": <COCO id>, "box": [...] }`, same fractions). `path` is `null` until the track is 0.8 s old, or when `PATH_MODEL`
 is unset. It is causal: `next_1s` uses only the last 0.8 s, and `surprise` is
 taken over the last ~5 s (all the history kept, so memory stays bounded). The
 `t` values drive the prediction, so real capture times beat arrival times when the
@@ -168,6 +170,11 @@ feed jitters. Errors come back as `{ "error": "…" }`. `training/live_replay.py
 replays a clip against it in real time and scores the predictions.
 
 ---
+
+**Small people and bags (`TILES=1`, off by default).** The detector letterboxes a frame to
+640, so a 57 px person in 1080p is ~19 px. `TILES=1` also runs the four overlapping
+quadrants (3/5 of the frame each) at 1.7x the scale and merges them by NMS. It costs ~5x the model time: too slow
+for real-time pacing on a laptop, fine on a GPU.
 
 ## The two-shot fast-exit pattern
 
