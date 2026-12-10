@@ -100,6 +100,56 @@ mod tests {
             split_from: None, split_by: None }
     }
 
+    // Followed by patch, not detector (#17): a textured bag on a textured floor, seen by the detector in
+    // a few frames only, must keep its track (and ID) through the frames it is missed.
+    fn noise(x: u32, y: u32, seed: u32) -> u8 {
+        ((x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663) ^ seed.wrapping_mul(83492791)).wrapping_mul(2654435761) >> 24) as u8
+    }
+    const BAG_AT: (u32, u32) = (150, 100); // 40x40 top-left
+    fn scene(bag: bool) -> image::RgbImage {
+        image::RgbImage::from_fn(320, 240, |x, y| {
+            let on_bag = bag && (BAG_AT.0..BAG_AT.0 + 40).contains(&x) && (BAG_AT.1..BAG_AT.1 + 40).contains(&y);
+            image::Rgb([noise(x, y, on_bag as u32); 3])
+        })
+    }
+    fn bag_det() -> Det { Det { x1: 150.0, y1: 100.0, x2: 190.0, y2: 140.0, score: 0.9, cls: BACKPACK } }
+    fn run(n: usize, seen: impl Fn(usize) -> bool, present: impl Fn(usize) -> bool, extra: &[(usize, Vec<Det>)]) -> (Vec<Track>, Vec<Custody>) {
+        let imgs: Vec<_> = (0..n).map(|f| scene(present(f))).collect();
+        let dets: Vec<Vec<Det>> = (0..n).map(|f| {
+            let mut v: Vec<Det> = if seen(f) { vec![bag_det()] } else { vec![] };
+            v.extend(extra.iter().filter(|e| e.0 == f).flat_map(|e| e.1.clone()));
+            v
+        }).collect();
+        let tracks = crate::track(&dets, &[], &identity::IdentityConfig::default(), false, &imgs);
+        let ev = detect(&tracks, n, T);
+        (tracks, ev)
+    }
+
+    #[test]
+    fn missed_object_keeps_its_track_and_id() {
+        let (tracks, _) = run(30, |f| f < 4 || (20..24).contains(&f), |_| true, &[]);
+        assert_eq!(tracks.len(), 1, "one bag, not one track per detector run");
+        assert_eq!(tracks[0].frame_idxs, (0..30).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn followed_object_is_dropped_when_its_patch_is_gone() {
+        let (tracks, _) = run(30, |f| f < 4, |f| f < 10, &[]);
+        assert_eq!((tracks.len(), tracks[0].last_frame), (1, 9));
+    }
+
+    // The owner stands at the bag for frames 0-9, a thief walks up at 12 and the bag is gone from 15; the
+    // detector only ever saw it in frames 0-3, so without the patch it ends at 3 with nobody around.
+    #[test]
+    fn followed_object_that_vanishes_next_to_a_non_owner_is_a_custody_change() {
+        let person = |cx: f32| Det { x1: cx - 30.0, y1: 45.0, x2: cx + 30.0, y2: 195.0, score: 0.9, cls: PERSON_CLASS };
+        let extra: Vec<(usize, Vec<Det>)> = (0..30).map(|f| (f, if f < 10 { vec![person(150.0)] } else if f >= 12 { vec![person(190.0)] } else { vec![] })).collect();
+        let (tracks, ev) = run(30, |f| f < 4, |f| f < 15, &extra);
+        let id = |first| tracks.iter().find(|t| t.cls == PERSON_CLASS && t.first_frame == first).unwrap().id;
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert_eq!((ev[0].owner, ev[0].taker), (id(0), id(12)));
+    }
+
     // Owner A has the bag frames 0-9, thief B joins at 8 and carries it off from
     // frame 15. B is near the bag for more frames than A over its whole life, so
     // the owner must come from before the change, not from the lifetime total.
