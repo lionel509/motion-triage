@@ -5,4 +5,5 @@
 cd "${0:A:h}" && python3 -m unittest discover -s training -q || { echo "presubmit: FAIL"; exit 1; }
 cd service || exit 1
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-~/.cache/cargo-target}
+find src -name '*.rs' -exec touch {} +  # the target dir is shared across worktrees; force a rebuild (#23)
 cargo test && echo "presubmit: PASS" || { echo "presubmit: FAIL"; exit 1; }
