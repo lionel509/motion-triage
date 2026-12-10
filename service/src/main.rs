@@ -253,6 +253,12 @@ fn nms(mut dets: Vec<Det>) -> Vec<Det> {
     keep
 }
 
+/// A tile box with an edge on the seam (the tile's inner edge at `inner`) was cut in two by it.
+fn on_seam(d: &Det, inner: (f32, f32), tile: (f32, f32)) -> bool {
+    let (ex, ey) = (tile.0 * 0.01, tile.1 * 0.01); // 1% of the tile
+    (d.x2 - inner.0).abs() <= ex || (d.x1 - inner.0).abs() <= ex || (d.y2 - inner.1).abs() <= ey || (d.y1 - inner.1).abs() <= ey
+}
+
 /// `detect`, plus (TILES=1) the four overlapping quadrants (3/5 of the frame each) at 1.7x the scale, merged
 /// by NMS: small people and bags the 640 letterbox shrinks away. ~5x the model time. A box a tile edge cut in two is dropped.
 fn detect(session: &Session, img: &image::RgbImage) -> Result<Vec<Det>> {
@@ -264,7 +270,7 @@ fn detect(session: &Session, img: &image::RgbImage) -> Result<Vec<Det>> {
         let tile = image::imageops::crop_imm(img, x, y, tw, th).to_image();
         let (inner_x, inner_y) = ((if x == 0 { tw } else { 0 }) as f32, (if y == 0 { th } else { 0 }) as f32);
         dets.extend(detect_one(session, &tile)?.into_iter()
-            .filter(|d| (d.x2 - inner_x).abs() > 2.0 && (d.x1 - inner_x).abs() > 2.0 && (d.y2 - inner_y).abs() > 2.0 && (d.y1 - inner_y).abs() > 2.0)
+            .filter(|d| !on_seam(d, (inner_x, inner_y), (tw as f32, th as f32)))
             .map(|d| Det { x1: d.x1 + x as f32, x2: d.x2 + x as f32, y1: d.y1 + y as f32, y2: d.y2 + y as f32, ..d }));
     }
     Ok(nms(dets))
@@ -312,8 +318,12 @@ fn track_step(tracks: &mut Vec<Track>, next_id: &mut usize, fi: usize, dets: &[D
               sigs: &[identity::ColorSig], cfg: &identity::IdentityConfig, gating: bool) {
     let sig_at = |di: usize| -> Option<identity::ColorSig> { sigs.get(di).copied() };
     let mut used = vec![false; dets.len()];
-    for t in tracks.iter_mut() {
-        if fi - t.last_frame > MAX_GAP { continue; }
+    // Two passes: every track claims the box it overlaps first, and only the ones left over fall back to distance.
+    // One pass let an earlier track's fallback take the box a later track overlaps, so close people swapped IDs (#6).
+    let n = tracks.len();
+    for (pass, ti) in (0..2).flat_map(|p| (0..n).map(move |i| (p, i))) {
+        let t = &mut tracks[ti];
+        if fi - t.last_frame > MAX_GAP || t.last_frame == fi { continue; }
         // Running clothing signature of this track (mean of seen frames).
         // Only meaningful when gating + we have sigs; cheap over a few frames.
         let tmean = if gating && !t.color_sigs.is_empty() {
@@ -341,7 +351,7 @@ fn track_step(tracks: &mut Vec<Track>, next_id: &mut usize, fi: usize, dets: &[D
         // survives a frame-to-frame jump bigger than a box. The veto is
         // STRICT here (overlap=0): this fallback is exactly the path that
         // stitches person-A-exits to person-B-enters.
-        if best.1 == usize::MAX {
+        if best.1 == usize::MAX && pass == 1 {
             let bh = (t.last.y2 - t.last.y1).max(1.0);
             let (lcx, lcy) = (t.last.cx(), t.last.cy());
             // Appearance-FREE motion veto (works at night/IR where color is
@@ -2139,6 +2149,25 @@ mod tests {
         let cfg = identity::IdentityConfig::default();
         let out = split_reversal_tracks(vec![t], &[], &[], None, None, &cfg, W, H, 16);
         assert_eq!(out.len(), 1, "weak color is Unknown → must not split");
+    }
+
+    // Close pair (#6): older track A has no box this frame, and B's box lies inside A's distance-fallback radius.
+    // B overlaps it, so B keeps it; one pass let A's fallback take it first and the two swapped IDs.
+    #[test]
+    fn overlap_beats_an_earlier_tracks_distance_fallback() {
+        let frames = vec![vec![det(150.0, 200.0, 200.0, PERSON_CLASS), det(300.0, 200.0, 200.0, PERSON_CLASS)],
+                          vec![det(305.0, 200.0, 200.0, PERSON_CLASS)]];
+        let t = track(&frames, &[], &identity::IdentityConfig::default(), false);
+        assert_eq!((t[0].centers.len(), t[1].centers.len()), (1, 2), "B keeps the box it overlaps");
+    }
+
+    // The seam tolerance is 1% of the tile (11.5 px of a 1152-wide tile), not a fixed 2 px.
+    #[test]
+    fn tile_seam_tolerance_scales_with_the_tile() {
+        let b = |x2| Det { x1: 900.0, y1: 100.0, x2, y2: 300.0, score: 0.9, cls: 0 };
+        let (inner, tile) = ((1152.0, 0.0), (1152.0, 648.0));
+        assert!(on_seam(&b(1143.0), inner, tile), "9 px short of the seam is still a cut box");
+        assert!(!on_seam(&b(1100.0), inner, tile), "52 px short is a whole box");
     }
 
     // TILES=1 merges overlapping tile + full-frame boxes: the same thing twice collapses, other classes stay.
