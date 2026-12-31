@@ -1634,7 +1634,9 @@ async fn main() -> Result<()> {
             // default rejects multi-frame posts mid-stream (curl error 55).
             .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
             .with_state(AppState { session, pose, behavior, sus, path, live: Default::default(), started: Instant::now(), id_on, id_cfg, reid, face });
-        let addr = format!("0.0.0.0:{port}");
+        // No login on this API: TRIAGE_HOST=127.0.0.1 keeps it on this machine.
+        let host = std::env::var("TRIAGE_HOST").unwrap_or_else(|_| "0.0.0.0".into());
+        let addr = format!("{host}:{port}");
         println!("motion-triage serving on {addr} (model {model}, pose {}, {}, {}, {}, path {})",
                  if pose_on { "on" } else { "off" }, beh_banner, sus_banner, id_banner,
                  path_on);

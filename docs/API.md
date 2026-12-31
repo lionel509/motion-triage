@@ -10,6 +10,9 @@ Primary: **HTTP / multipart**, matching the shape most NVR pipelines already
 speak. A gRPC mirror ([`proto/motion.proto`](../proto/motion.proto)) exists for
 streaming / typed callers; both return the same `Verdict`.
 
+The service has no login and listens on every interface by default. Set
+`TRIAGE_HOST=127.0.0.1` when the caller runs on the same machine.
+
 ---
 
 ## `POST /analyze`
